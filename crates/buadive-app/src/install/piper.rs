@@ -1,18 +1,49 @@
-//! Verified Piper x64 runtime and en_US-lessac-low (16 kHz, one speaker).
+//! Verified Piper x64 runtime with an English (en_US-lessac-low) and a German voice (de_DE-thorsten-medium).
 use super::{download_pinned_set, models_folder, PinnedFile};
 use anyhow::{ensure, Result};
 use std::path::{Path, PathBuf};
 
-pub const MODEL: &str = "en_US-lessac-low.onnx";
-const FILES: [PinnedFile; 4] = [
+const ENGLISH: &str = "en_US-lessac-low.onnx";
+const GERMAN: &str = "de_DE-thorsten-medium.onnx";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Voice {
+    English,
+    German,
+}
+
+impl Voice {
+    pub fn model(self) -> &'static str {
+        match self {
+            Self::English => ENGLISH,
+            Self::German => GERMAN,
+        }
+    }
+
+    pub fn sample_rate(self) -> u32 {
+        match self {
+            Self::English => 16_000,
+            Self::German => 22_050,
+        }
+    }
+}
+
+const FILES: [PinnedFile; 7] = [
     ("runtime.zip", "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip",
         22477236, "f3c58906402b24f3a96d92145f58acba6d86c9b5db896d207f78dc80811efcea"),
-    (MODEL, "https://huggingface.co/rhasspy/piper-voices/resolve/b35e8d70c72a6e090b48d2886a80bce91d8a9593/en/en_US/lessac/low/en_US-lessac-low.onnx",
+    (ENGLISH, "https://huggingface.co/rhasspy/piper-voices/resolve/b35e8d70c72a6e090b48d2886a80bce91d8a9593/en/en_US/lessac/low/en_US-lessac-low.onnx",
         63201294, "f7d01dde371555732c4c314111ac79672b1a5ce2fc19266ab42178fd8df7f375"),
     ("en_US-lessac-low.onnx.json", "https://huggingface.co/rhasspy/piper-voices/resolve/b35e8d70c72a6e090b48d2886a80bce91d8a9593/en/en_US/lessac/low/en_US-lessac-low.onnx.json",
         4882, "45754dfdebb3b8661c3fc564713772deec6e064feeb5b4e9594857dc7305193a"),
     ("MODEL_CARD", "https://huggingface.co/rhasspy/piper-voices/resolve/b35e8d70c72a6e090b48d2886a80bce91d8a9593/en/en_US/lessac/low/MODEL_CARD",
         345, "f4f5b5ab354ab71dd2c71b571bcd0879b259ddfabaa5169b968a60427d0b73f3"),
+    // The v1.0.0 files. Later German medium voices need Piper 1.5 and crash this runtime.
+    (GERMAN, "https://huggingface.co/rhasspy/piper-voices/resolve/375a0fe641dea077c2a47b4e9a056d6da521eed3/de/de_DE/thorsten/medium/de_DE-thorsten-medium.onnx",
+        63201294, "7e64762d8e5118bb578f2eea6207e1a35a8e0c30595010b666f983fc87bb7819"),
+    ("de_DE-thorsten-medium.onnx.json", "https://huggingface.co/rhasspy/piper-voices/resolve/375a0fe641dea077c2a47b4e9a056d6da521eed3/de/de_DE/thorsten/medium/de_DE-thorsten-medium.onnx.json",
+        4819, "974adee790533adb273a1ac88f49027d2a1b8f0f2cf4905954a4791e79264e85"),
+    ("de_DE-thorsten-medium.MODEL_CARD", "https://huggingface.co/rhasspy/piper-voices/resolve/375a0fe641dea077c2a47b4e9a056d6da521eed3/de/de_DE/thorsten/medium/MODEL_CARD",
+        285, "5196b5ab0794e6056263a1f37c18bec407b61ac187529bee29d1c366871e5c9e"),
 ];
 
 pub fn directory() -> Result<PathBuf> {
@@ -30,6 +61,7 @@ fn complete(dir: &Path) -> bool {
         "piper/piper_phonemize.dll",
         "piper/espeak-ng.dll",
         "piper/espeak-ng-data/en_dict",
+        "piper/espeak-ng-data/de_dict",
     ]
     .iter()
     .all(|file| dir.join(file).is_file())

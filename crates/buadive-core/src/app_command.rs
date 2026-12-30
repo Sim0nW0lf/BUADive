@@ -116,7 +116,11 @@ static PHRASES: LazyLock<Vec<(String, AppCommand)>> = LazyLock::new(|| {
     for phrase in ["done reading", "im done reading", "finished reading"] {
         out.push((phrase.into(), HideOutput));
     }
-    for phrase in ["shush", "quiet", "be quiet", "stop speaking", "stop reading aloud"] {
+    // German is folded like French: "hör auf" arrives here as "hor auf".
+    for phrase in [
+        "shush", "quiet", "be quiet", "stop speaking", "stop reading aloud",
+        "ruhe", "sei ruhig", "sei still", "sei leise", "hor auf zu reden", "hor auf zu sprechen", "hor auf vorzulesen",
+    ] {
         out.push((phrase.into(), StopSpeaking));
     }
     out
@@ -133,6 +137,7 @@ const LEADING: &[&str] = &[
     "te rog", "va rog", "poti sa", "hai", "si", "apoi", "acum",
     "tu peux", "peux tu", "est ce que tu peux", "sil te plait", "stp", "svp", "et", "puis", "ensuite", "maintenant", "bon", "alors",
     "faut", "il faut", "essaie de",
+    "bitte",
 ];
 const TRAILING: &[&str] = &[
     "please", "now", "right now", "for now", "for me", "for a while", "for a bit", "anymore",
@@ -141,6 +146,7 @@ const TRAILING: &[&str] = &[
     "makasih", "terima kasih",
     "te rog", "va rog", "acum", "un pic", "putin", "din nou", "mersi", "multumesc",
     "sil te plait", "sil vous plait", "stp", "svp", "maintenant", "un peu", "pour linstant", "encore", "merci",
+    "bitte",
 ];
 
 struct Scan {
@@ -221,6 +227,8 @@ mod tests {
             ("Done reading.", vec![HideOutput]),
             ("Quiet!", vec![StopSpeaking]),
             ("Shush and hide the reply.", vec![StopSpeaking, HideOutput]),
+            ("Ruhe bitte!", vec![StopSpeaking]),
+            ("Bitte hör auf vorzulesen.", vec![StopSpeaking]),
             ("Stop listening.", vec![StopListening]),
             ("You can stop listening now.", vec![StopListening]),
             ("Don't listen any more.", vec![StopListening]),
@@ -297,6 +305,8 @@ mod tests {
             "Open settings",
             "Hide the notch and open YouTube",
             "Stop listening and",
+            "Aktiviere den Ruhezustand",
+            "Bitte öffne YouTube",
         ] {
             assert_eq!(parse(text), None, "{text}");
         }

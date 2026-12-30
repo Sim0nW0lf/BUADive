@@ -1,5 +1,5 @@
 //! Optional Windows speech. Only the final answer goes to the local process, through stdin.
-use crate::install::piper;
+use crate::install::piper::{self, Voice};
 use anyhow::{anyhow, ensure, Result};
 use buadive_voice::{SpeechFeedbackGuard, VoiceEngine};
 use std::{path::Path, process::Stdio, time::Duration};
@@ -42,10 +42,12 @@ impl Speaker {
                 crate::notch::wake();
                 let (tx, rx) = mpsc::channel(6);
                 let active = guard.clone();
-                let device =
-                    tokio::task::spawn_blocking(move || buadive_voice::play_speech(rx, active));
+                let reader = voice_for(&spoken);
+                let device = tokio::task::spawn_blocking(move || {
+                    buadive_voice::play_speech(rx, reader.sample_rate(), active)
+                });
                 let result = tokio::select! {
-                    result = synthesize(&dir,&spoken,tx) => result,
+                    result = synthesize(&dir, reader, &spoken, tx) => result,
                     _ = interrupted(guard) => Ok(()),
                 };
                 if let Err(e) = result {
@@ -80,6 +82,96 @@ async fn interrupted(guard: &SpeechFeedbackGuard) {
     }
 }
 
+/// Common words that the other language does not have. "was", "die" or "in" would prove nothing.
+const GERMAN_WORDS: &[&str] = &[
+    "der", "das", "den", "dem", "und", "ist", "sind", "nicht", "ein", "eine", "einen", "kein", "keine", "ich", "du",
+    "dir", "dich", "dein", "deine", "es", "mit", "auf", "für", "von", "zu", "zum", "zur", "im", "noch", "nur", "schon",
+    "bei", "habe", "hast", "wurde", "wird", "fertig", "erledigt", "offen", "ja", "nein",
+];
+const ENGLISH_WORDS: &[&str] = &[
+    "the", "a", "and", "is", "are", "not", "no", "yes", "you", "your", "i", "it", "this", "that", "to", "of",
+    "for", "with", "from", "on", "at", "has", "have", "done", "opened", "could", "failed", "stopped",
+];
+
+/// Picks the voice by counting typical words. A tie, such as a bare number, is read in German.
+fn voice_for(text: &str) -> Voice {
+    let (mut german, mut english) = (0, 0);
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+        let word = word.to_lowercase();
+        german += usize::from(
+            GERMAN_WORDS.contains(&word.as_str()) || word.contains(['ä', 'ö', 'ü', 'ß']),
+        );
+        english += usize::from(ENGLISH_WORDS.contains(&word.as_str()));
+    }
+    if english > german { Voice::English } else { Voice::German }
+}
+
+const MONTHS: &[&str] = &[
+    "Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November",
+    "Dezember",
+];
+const DAYS: &[&str] = &[
+    "erst", "zweit", "dritt", "viert", "fünft", "sechst", "siebt", "acht", "neunt", "zehnt", "elft", "zwölft",
+    "dreizehnt", "vierzehnt", "fünfzehnt", "sechzehnt", "siebzehnt", "achtzehnt", "neunzehnt", "zwanzigst",
+    "einundzwanzigst", "zweiundzwanzigst", "dreiundzwanzigst", "vierundzwanzigst", "fünfundzwanzigst",
+    "sechsundzwanzigst", "siebenundzwanzigst", "achtundzwanzigst", "neunundzwanzigst", "dreißigst",
+    "einunddreißigst",
+];
+
+/// Piper ends the sentence at "30. Dezember" and "Nr. 5", and says "Uhr" twice for "14:30 Uhr".
+fn spell_out_german(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut words = text.split_whitespace().peekable();
+    let mut previous = "";
+    while let Some(word) = words.next() {
+        let next = words.peek().copied().unwrap_or_default();
+        let after_uhr = next
+            .strip_prefix("Uhr")
+            .filter(|rest| !rest.starts_with(char::is_alphanumeric));
+        let clock = word.split_once(':').filter(|(hours, minutes)| {
+            minutes.len() == 2 && hours.parse::<u8>().is_ok() && minutes.parse::<u8>().is_ok()
+        });
+        let day = word
+            .strip_suffix('.')
+            .and_then(|day| day.parse::<usize>().ok())
+            .and_then(|day| DAYS.get(day.wrapping_sub(1)))
+            .filter(|_| MONTHS.contains(&next.trim_matches(|c: char| !c.is_alphabetic())));
+        out.push(if let (Some((hours, minutes)), Some(rest)) = (clock, after_uhr) {
+            if minutes == "00" {
+                hours.to_owned()
+            } else {
+                words.next();
+                format!("{word}{rest}")
+            }
+        } else if let Some(day) = day {
+            format!("{day}{}", if previous.eq_ignore_ascii_case("der") { "e" } else { "en" })
+        } else {
+            let full = match (word, next) {
+                ("z.", "B.") | ("d.", "h.") => {
+                    words.next();
+                    if word == "z." { "zum Beispiel" } else { "das heißt" }
+                }
+                ("z.B.", _) => "zum Beispiel",
+                ("bzw.", _) => "beziehungsweise",
+                ("ca.", _) => "circa",
+                ("inkl.", _) => "inklusive",
+                ("Nr.", _) => "Nummer",
+                _ => word,
+            };
+            full.to_owned()
+        });
+        previous = word;
+    }
+    out.join(" ")
+}
+
+/// Piper would read an emoji by its name. Chat titles often start with one.
+fn without_emoji(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(*c as u32, 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x1F000..=0x1FAFF | 0xFE0F | 0x200D))
+        .collect()
+}
+
 /// Feed bounded lines for low time to first audio. Never split UTF-8 inside a code point.
 fn phrases(text: &str) -> String {
     let mut out = String::new();
@@ -106,10 +198,20 @@ fn phrases(text: &str) -> String {
     out
 }
 
-async fn synthesize(dir: &Path, text: &str, audio: mpsc::Sender<Vec<i16>>) -> Result<()> {
+async fn synthesize(
+    dir: &Path,
+    voice: Voice,
+    text: &str,
+    audio: mpsc::Sender<Vec<i16>>,
+) -> Result<()> {
+    let text = without_emoji(text);
+    let lines = phrases(&match voice {
+        Voice::English => text,
+        Voice::German => spell_out_german(&text),
+    });
     let mut child = tokio::process::Command::new(dir.join("piper/piper.exe"))
         .current_dir(dir)
-        .args(["--model", piper::MODEL, "--output_raw"])
+        .args(["--model", voice.model(), "--output_raw"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -125,7 +227,7 @@ async fn synthesize(dir: &Path, text: &str, audio: mpsc::Sender<Vec<i16>>) -> Re
         .take()
         .ok_or_else(|| anyhow!("Missing Piper audio"))?;
     let write = async move {
-        stdin.write_all(phrases(text).as_bytes()).await?;
+        stdin.write_all(lines.as_bytes()).await?;
         drop(stdin);
         Ok::<_, anyhow::Error>(())
     };
@@ -179,8 +281,37 @@ fn long_replies_keep_all_words_and_bound_the_first_chunk() {
     );
 }
 
+#[test]
+fn replies_are_read_in_their_own_language() {
+    for (text, want) in [
+        ("Du hast 73 offene Tickets.", Voice::German),
+        ("Fertig.", Voice::German),
+        ("Die Seite \"The Settings\" ist offen und nicht gespeichert.", Voice::German),
+        ("73", Voice::German),
+        ("The website is ready.", Voice::English),
+        ("Done.", Voice::English),
+        ("The email from Müller is open.", Voice::English),
+    ] {
+        assert_eq!(voice_for(text), want, "{text}");
+    }
+}
+
+#[test]
+fn german_dates_times_and_abbreviations_are_spelled_out() {
+    for (text, want) in [
+        ("Fällig am 30. Dezember, der 3. März ist frei.", "Fällig am dreißigsten Dezember, der dritte März ist frei."),
+        ("Es sind 30. Danach folgt IT-257.", "Es sind 30. Danach folgt IT-257."),
+        ("Von 9:00 Uhr bis 14:30 Uhr.", "Von 9 Uhr bis 14:30."),
+        ("Die 14:30 Uhrzeit", "Die 14:30 Uhrzeit"),
+        ("Ticket Nr. 5, z. B. ca. 2 kg", "Ticket Nummer 5, zum Beispiel circa 2 kg"),
+    ] {
+        assert_eq!(spell_out_german(text), want);
+    }
+    assert_eq!(without_emoji("👀 🖥️ Straße „A“ – 5 €"), "  Straße „A“ – 5 €");
+}
+
 #[tokio::test]
-#[ignore = "Downloads pinned Windows Piper voice into a test folder and synthesizes without playing audio"]
+#[ignore = "Downloads pinned Windows Piper voices into a test folder and synthesizes without playing audio"]
 async fn verify_local_voice() -> Result<()> {
     let dir = std::env::var_os("BUADIVE_PIPER_TEST_DIR")
         .map(std::path::PathBuf::from)
@@ -189,19 +320,35 @@ async fn verify_local_voice() -> Result<()> {
         });
     piper::install(dir.clone(), |_| {}).await?;
     ensure!(piper::ready(&dir));
-    let (tx, mut rx) = mpsc::channel(6);
-    let consume = async {
-        let mut samples: Vec<i16> = Vec::new();
-        while let Some(block) = rx.recv().await {
-            samples.extend(block);
-        }
-        ensure!(samples.len() > 8000 && samples.iter().any(|s| s.unsigned_abs() > 500));
-        println!("Received {} real 16 kHz samples", samples.len());
-        Ok::<_, anyhow::Error>(())
-    };
-    tokio::try_join!(
-        synthesize(&dir, "Hello, this is a local voice test.", tx),
-        consume
-    )?;
+    for (voice, text) in [
+        (Voice::English, "Hello, this is a local voice test."),
+        (Voice::German, "Hallo, das ist ein Test der deutschen Stimme."),
+    ] {
+        let (tx, mut rx) = mpsc::channel(6);
+        let consume = async {
+            let mut samples: Vec<i16> = Vec::new();
+            while let Some(block) = rx.recv().await {
+                samples.extend(block);
+            }
+            ensure!(samples.len() > 8000 && samples.iter().any(|s| s.unsigned_abs() > 500));
+            println!("{voice:?}: received {} real {} Hz samples", samples.len(), voice.sample_rate());
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(synthesize(&dir, voice, text, tx), consume)?;
+    }
+
+    // Umlauts must survive the pipe. The debug log prints the phonemes.
+    let mut child = tokio::process::Command::new(dir.join("piper/piper.exe"))
+        .current_dir(&dir)
+        .args(["--model", Voice::German.model(), "--output_raw", "--debug"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("Missing Piper input"))?;
+    stdin.write_all("Größe\n".as_bytes()).await?;
+    drop(stdin);
+    let log = child.wait_with_output().await?.stderr;
+    ensure!(String::from_utf8_lossy(&log).contains("øː"), "Umlauts are not read correctly");
     Ok(())
 }

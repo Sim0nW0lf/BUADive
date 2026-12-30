@@ -12,6 +12,8 @@ try {
     Get-FileHash -LiteralPath $setup -Algorithm SHA256
     pwsh -NoProfile -File (Join-Path $PSScriptRoot 'test-setup.ps1') -Setup $setup
     Write-Output "Installer test exit code: $LASTEXITCODE"
+    cargo test --locked --workspace verify_local_voice -- --ignored --nocapture
+    Write-Output "Voice test exit code: $LASTEXITCODE"
     $global:LASTEXITCODE = 0
 } finally {
     Pop-Location
