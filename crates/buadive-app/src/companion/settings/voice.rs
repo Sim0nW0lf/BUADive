@@ -240,14 +240,14 @@ fn spoken_replies(s: &CompanionState, k: &Kit, stack: bool) -> El {
     if matches!(s.speech_pack, SpeechPack::Ready) {
         return toggle_row(
             "Read replies aloud",
-            "Piper · German (Thorsten) or English (Lessac), matching the reply. The mic listens for “Ruhe”, “quiet” or “shush” during playback when speech recognition is ready.",
+            "Piper · German, English. The mic listens for “Ruhe” or “quiet” during playback when speech recognition is ready.",
             on, "sw-read-replies", move |s| s.read_replies(!on), k,
         );
     }
     let mut line = if stack { col().w_full() } else { row().w_full().items_center().justify_between() };
     line = line.gap(14.).py(6.).child(col().min_w(0.).shrink().grow(1.).gap(4.)
         .child(text("Read replies aloud").font(inter_style(14., 510.)).color(text_primary()))
-        .child(text("Piper · German (Thorsten) and English (Lessac) · 149 MB. Runs locally. The mic listens for “Ruhe”, “quiet” or “shush” during playback.")
+        .child(text("Piper · German, English · 149 MB. Runs locally. The mic listens for “Ruhe” or “quiet” during playback.")
             .w_full().wrap().font(inter_style(12.5, 420.).lh(18.)).color(text_dim())));
     match &s.speech_pack {
         SpeechPack::Installing(percent) => line.child(field_label(&format!("Installing {percent}%"))),
