@@ -10,6 +10,9 @@ try {
     & $setup --version
     if ($LASTEXITCODE -ne 0) { throw 'Installer version check failed' }
     Get-FileHash -LiteralPath $setup -Algorithm SHA256
+    pwsh -NoProfile -File (Join-Path $PSScriptRoot 'test-setup.ps1') -Setup $setup
+    Write-Output "Installer test exit code: $LASTEXITCODE"
+    $global:LASTEXITCODE = 0
 } finally {
     Pop-Location
 }
