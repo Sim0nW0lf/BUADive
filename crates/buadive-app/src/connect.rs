@@ -1,11 +1,13 @@
 //! Dive 3 Phase 5 one-command MCP client installer (`buadive connect`, inspired by Freefall).
 //!
-//! Atomically registers `buadive mcp` in Claude Code, Codex, Antigravity, Cursor, OpenCode,
+//! Atomically registers `buadive mcp` in Claude Code, Antigravity, Cursor, OpenCode,
 //! or T3 Code JSON MCP config files with UTF-8 BOM stripping and `--dry-run` preview.
+//! Codex keeps its servers in `config.toml`, so its own CLI adds the entry.
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpClient {
@@ -49,14 +51,15 @@ impl McpClient {
         }
     }
 
-    pub fn config_path_in(self, home: &Path) -> PathBuf {
-        match self {
+    /// The JSON file with the client's MCP servers. Codex has none, see `connect_codex`.
+    pub fn json_config_in(self, home: &Path) -> Option<PathBuf> {
+        Some(match self {
             Self::Claude => home.join(".claude.json"),
-            Self::Codex => home.join(".codex").join("mcp.json"),
+            Self::Codex => return None,
             Self::Antigravity => home.join(".gemini").join("antigravity").join("mcp_config.json"),
             Self::Cursor => home.join(".cursor").join("mcp.json"),
             Self::OpenCode => home.join(".config").join("opencode").join("mcp.json"),
-        }
+        })
     }
 }
 
@@ -107,6 +110,30 @@ pub fn upsert_mcp_config(path: &Path, exe_path: &Path, dry_run: bool) -> Result<
     Ok(formatted)
 }
 
+/// Registers BUA Dive with `codex mcp add`, which also honors `CODEX_HOME`.
+fn connect_codex(exe: &Path, dry_run: bool) -> Result<()> {
+    let exe = exe.to_string_lossy();
+    if dry_run {
+        println!("[dry-run] Would run: codex mcp add buadive -- \"{exe}\" mcp\n");
+        return Ok(());
+    }
+    let codex = buadive_providers::resolve_executable("codex")
+        .ok_or_else(|| anyhow!("Codex CLI not found. Install it, then run `buadive connect codex`"))?;
+    // Adding the server again would drop settings such as `default_tools_approval_mode`.
+    let current = Command::new(&codex).args(["mcp", "get", "buadive", "--json"]).output()?;
+    let current: Value = serde_json::from_slice(&current.stdout).unwrap_or_default();
+    if current["transport"]["command"] == *exe && current["transport"]["args"] == json!(["mcp"]) {
+        println!("Codex is already connected");
+        return Ok(());
+    }
+    let added = Command::new(&codex).args(["mcp", "add", "buadive", "--", &*exe, "mcp"]).output()?;
+    if !added.status.success() {
+        return Err(anyhow!("`codex mcp add` failed: {}", String::from_utf8_lossy(&added.stderr).trim()));
+    }
+    println!("Connected Codex (command: {exe} mcp)");
+    Ok(())
+}
+
 pub fn run_connect(client_arg: &str, dry_run: bool) -> Result<()> {
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -115,8 +142,16 @@ pub fn run_connect(client_arg: &str, dry_run: bool) -> Result<()> {
     let exe = std::env::current_exe().context("Could not locate buadive.exe")?;
     let clients = McpClient::from_str_loose(client_arg)?;
 
+    let only_one = clients.len() == 1;
     for client in clients {
-        let cfg_path = client.config_path_in(&home);
+        let Some(cfg_path) = client.json_config_in(&home) else {
+            match connect_codex(&exe, dry_run) {
+                // `connect all` goes on with the other clients.
+                Err(err) if !only_one => eprintln!("Skipped Codex: {err}"),
+                result => result?,
+            }
+            continue;
+        };
         let preview = upsert_mcp_config(&cfg_path, &exe, dry_run)?;
         if dry_run {
             println!(
@@ -144,7 +179,7 @@ mod tests {
     #[test]
     fn upserts_buadive_mcp_preserving_existing_servers_and_stripping_utf8_bom() {
         let dir = std::env::temp_dir().join(format!("bua-connect-{}", std::process::id()));
-        let cfg = McpClient::Cursor.config_path_in(&dir);
+        let cfg = McpClient::Cursor.json_config_in(&dir).unwrap();
         std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         // Seed with UTF-8 BOM and an existing MCP server
         std::fs::write(
