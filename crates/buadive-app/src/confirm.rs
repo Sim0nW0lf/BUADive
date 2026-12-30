@@ -96,6 +96,8 @@ fn is_refusal(word: &str) -> bool {
     matches!(
         word,
         "no" | "nope" | "nah" | "deny" | "denied" | "cancel" | "stop" | "abort" | "reject" | "don't"
+            // German, because "Okay, nein" would otherwise count as "okay"
+            | "nein" | "nicht" | "abbrechen"
     )
 }
 
@@ -951,6 +953,13 @@ mod tests {
         }
         assert_eq!(classify_voice_approval("Ya, lanjutkan"), Some(ConfirmOutcome::Approved));
         assert_eq!(classify_voice_approval("Itu apa ya?"), None);
+    }
+
+    #[test]
+    fn german_refusals_win_over_an_english_yes() {
+        for no in ["Nein", "Okay, nein", "Nein, ok", "Nicht senden, okay", "Abbrechen", "Nein, bypass all"] {
+            assert_eq!(classify_voice_approval(no), Some(ConfirmOutcome::Denied), "{no}");
+        }
     }
 
     #[test]

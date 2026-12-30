@@ -373,6 +373,12 @@ pub fn is_safe_early_stream_action(step: &PlannedStep, snap: Option<&UiSnapshot>
             "cumpara",
             "plateste",
             "finalizeaza",
+            // German, beyond the labels that `is_consequential_label` knows
+            "abmelden",
+            "anmelden",
+            "konto wechseln",
+            "entfernen",
+            "bestätigen",
         ];
         // French, without accents
         const HELD_FRENCH: &[&str] = &[
