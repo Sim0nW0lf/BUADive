@@ -423,11 +423,16 @@ pub fn ready() -> bool {
 pub fn restart() {
     RESTART.store(true, Ordering::Release);
 }
-pub fn finish() -> Result<()> {
+pub fn finish(automatic: bool) -> Result<()> {
     let Some(next) = PENDING.lock().take() else {
         return Ok(());
     };
-    install(next, RESTART.load(Ordering::Acquire))
+    let restart = RESTART.load(Ordering::Acquire);
+    if !automatic && !restart {
+        let _ = std::fs::remove_file(next.file);
+        return Ok(());
+    }
+    install(next, restart)
 }
 
 #[cfg(unix)]

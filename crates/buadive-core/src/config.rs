@@ -736,6 +736,10 @@ pub struct AppConfig {
     /// Launch BUA Dive quietly in the background (notch + tray) when Windows starts
     #[serde(default)]
     pub launch_at_startup: bool,
+    /// Check GitHub in the background and install newer releases on exit.
+    /// When off, only "Check now" and "Install and restart" do either.
+    #[serde(default = "default_true")]
+    pub automatic_updates: bool,
     /// Apps excluded from UIA reads and screenshot capture for privacy (password managers, etc.)
     #[serde(default = "default_excluded_apps")]
     pub excluded_apps: Vec<String>,
@@ -798,6 +802,7 @@ impl Default for AppConfig {
             answers_on_screen: false,
             close_to_tray: true,
             launch_at_startup: false,
+            automatic_updates: true,
             excluded_apps: default_excluded_apps(),
             set_of_mark_enabled: true,
             stuck_escalation_model: String::new(),

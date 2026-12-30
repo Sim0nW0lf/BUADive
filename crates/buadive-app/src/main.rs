@@ -663,6 +663,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     notch::spawn_dynamic_notch(notch_shared)?;
 
     let harness_shutdown = harness.clone();
+    let exit_config = Arc::clone(&cfg);
     let deps = Arc::new(companion::AppDeps {
         harness,
         voice: voice.clone(),
@@ -691,7 +692,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         .await
     });
     rt.shutdown_timeout(Duration::from_secs(1));
-    let result = updates::finish();
+    let result = updates::finish(exit_config.read().automatic_updates);
     if let Err(e) = &result {
         tracing::error!("Update finish failed: {e:#}");
         package::report_error(e);

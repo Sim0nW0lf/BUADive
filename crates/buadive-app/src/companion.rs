@@ -355,7 +355,7 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
-            update_status: "Automatic updates enabled".into(),
+            update_status: update_setting_label(cfg.automatic_updates).into(),
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -506,7 +506,7 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
-            update_status: "Automatic updates enabled".into(),
+            update_status: update_setting_label(cfg.automatic_updates).into(),
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -1529,6 +1529,10 @@ fn code_block(content: &str, color: Color) -> El {
         .child(text(content.to_owned()).font(inter_style(13., 420.).lh(19.)).color(color).wrap())
 }
 
+fn update_setting_label(automatic: bool) -> &'static str {
+    if automatic { "Automatic updates enabled" } else { "Automatic updates are off" }
+}
+
 fn toggle_row(
     title: &str,
     subtitle: &str,
@@ -1742,7 +1746,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             let updates = ready_handle.clone();
             ready_deps.runtime.spawn(async move {
                 loop {
-                    updates.update(|s, _| s.check_updates());
+                    updates.update(|s, _| if s.cfg_snapshot.automatic_updates { s.check_updates() });
                     tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
                 }
             });
