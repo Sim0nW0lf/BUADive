@@ -791,7 +791,7 @@ fn codex_reasoning_summary(effort: ReasoningEffort) -> &'static str {
 }
 
 fn codex_base_instructions(system_prompt: &str) -> String {
-    let contract = format!("Produce ONLY one raw JSON object for the external BUA Dive {} desktop runner. BUA Dive executes all desktop actions after you respond. Never invoke built-in shell, file, patch, or MCP tools.", buadive_core::paths::OS);
+    let contract = format!("Produce ONLY one raw JSON object for the external BUA Dive {} desktop runner. BUA Dive executes all desktop actions after you respond. Never invoke built-in shell, file, or patch tools. MCP tools from the user's Codex configuration are allowed only to read data that answers the request without using the screen. Write no text before or between those calls.", buadive_core::paths::OS);
     if system_prompt.trim().is_empty() {
         contract
     } else {
