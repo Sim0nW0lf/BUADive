@@ -28,8 +28,13 @@ struct TurnDone {
     fallback_text: String,
 }
 
+const TURN_TIMEOUT: Duration = Duration::from_secs(45);
+/// A lookup can wait for another agent to finish its answer.
+const LOOKUP_TURN_TIMEOUT: Duration = Duration::from_secs(240);
+
 struct ActiveTurn {
     thread_id: String,
+    uses_mcp: bool,
     turn_id: Option<String>,
     delta_tx: mpsc::UnboundedSender<TurnDelta>,
     fallback_text: String,
@@ -265,6 +270,16 @@ impl WarmCodexClient {
                                     }
                                     let _ =
                                         active.delta_tx.send(TurnDelta::Thought(delta.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    "item/started" => {
+                        if params.pointer("/item/type").and_then(|v| v.as_str()) == Some("mcpToolCall") {
+                            let tid = params.get("threadId").and_then(|v| v.as_str()).unwrap_or("");
+                            if let Some(active) = active_bg.lock().await.as_mut() {
+                                if active.thread_id == tid {
+                                    active.uses_mcp = true;
                                 }
                             }
                         }
@@ -646,6 +661,7 @@ impl WarmCodexClient {
                 let mut guard = self.active_turn.lock().await;
                 *guard = Some(ActiveTurn {
                     thread_id: thread_id.clone(),
+                    uses_mcp: false,
                     turn_id: None,
                     delta_tx: local_tx,
                     fallback_text: String::new(),
@@ -710,7 +726,13 @@ impl WarmCodexClient {
                 }
             }
 
-            let wait_res = tokio::time::timeout(Duration::from_secs(45), done_rx).await;
+            let mut done_rx = done_rx;
+            let mut wait_res = tokio::time::timeout(TURN_TIMEOUT, &mut done_rx).await;
+            let uses_mcp = self.active_turn.lock().await.as_ref()
+                .is_some_and(|active| active.thread_id == thread_id && active.uses_mcp);
+            if wait_res.is_err() && uses_mcp {
+                wait_res = tokio::time::timeout(LOOKUP_TURN_TIMEOUT - TURN_TIMEOUT, &mut done_rx).await;
+            }
             let done = match wait_res {
                 Ok(Ok(d)) => d,
                 Ok(Err(_)) => {
@@ -724,7 +746,8 @@ impl WarmCodexClient {
                     self.turn_done_notify.notify_waiters();
                     let _ = collector.await;
                     self.shutdown().await;
-                    return Err(anyhow!("Codex took more than 45 seconds to respond"));
+                    let limit = if uses_mcp { LOOKUP_TURN_TIMEOUT } else { TURN_TIMEOUT };
+                    return Err(anyhow!("Codex took more than {} seconds to respond", limit.as_secs()));
                 }
             };
 
@@ -791,7 +814,7 @@ fn codex_reasoning_summary(effort: ReasoningEffort) -> &'static str {
 }
 
 fn codex_base_instructions(system_prompt: &str) -> String {
-    let contract = format!("Produce ONLY one raw JSON object for the external BUA Dive {} desktop runner. BUA Dive executes all desktop actions after you respond. Never invoke built-in shell, file, or patch tools. MCP tools from the user's Codex configuration are allowed only to read data that answers the request without using the screen. Write no text before or between those calls.", buadive_core::paths::OS);
+    let contract = format!("Produce ONLY one raw JSON object for the external BUA Dive {} desktop runner. BUA Dive executes all desktop actions after you respond. Never invoke built-in shell, file, or patch tools. MCP tools from the user's Codex configuration are allowed only to look something up without using the screen, including asking an assistant chat that the user's instructions name. Never use them to change anything else. Write no text before or between those calls.", buadive_core::paths::OS);
     if system_prompt.trim().is_empty() {
         contract
     } else {
