@@ -260,7 +260,12 @@ impl ToolExecutor {
     /// sends, publishes, buys or deletes, or a note that the control has none.
     pub fn approval_label(&self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>) -> Option<String> {
         let number = args.get("number").and_then(|v| v.as_u64()).and_then(|n| self.numbers.resolve(n as usize));
-        crate::consent::approval_label(tool, args, last_snap, number.as_ref().map(|(_, badge)| badge))
+        crate::consent::approval_label(tool, args, last_snap, number.as_ref().map(|(_, badge)| badge)).or_else(|| {
+            // The fuzzy app search also finds a shell for "comman" or "windows term".
+            let app = args["app"].as_str().filter(|_| tool == "open_app")?;
+            let target = self.apps.launch_targets(app).into_iter().find(|t| crate::consent::is_shell_or_script_app(t))?;
+            Some(format!("launch '{target}'"))
+        })
     }
 
     pub async fn execute(
