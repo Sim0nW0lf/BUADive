@@ -4847,7 +4847,9 @@ impl AgentHarness {
                     // Do NOT wrap the whole batch in BatchCursorScope: each atomic click (<2ms),
                     // scroll (<0.1ms), and Blender hotkey (~25ms) saves & restores the user's
                     // physical cursor immediately so the user keeps full independent cursor control!
+                    let mut search_box = crate::consent::SearchBox::default();
                     for (idx, mut planned) in batch_steps.into_iter().enumerate() {
+                        let searches = search_box.takes(&planned.tool, &planned.args);
                         // Never replay an action that already executed incrementally during streaming!
                         let step_seq = (idx + 1) as u64;
                         let step_key = ActionKey {
@@ -4960,7 +4962,7 @@ impl AgentHarness {
                             }
                         }
                         // IDs come from the screen the steps were planned on, which may have changed since.
-                        if pinned_hwnd.is_none() && is_spoken(&input)
+                        if pinned_hwnd.is_none() && is_spoken(&input) && !searches
                             && [last_snap.as_ref(), pre_batch_snap.as_ref()].into_iter().any(|snap| {
                                 crate::consent::waits_for_speech_end(&planned.tool, &planned.args, snap)
                             })

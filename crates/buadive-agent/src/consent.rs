@@ -153,6 +153,29 @@ pub(crate) fn waits_for_speech_end(tool: &str, args: &Value, snap: Option<&UiSna
     }
 }
 
+/// Follows a batch through a search box or address bar. Typing and Enter there only open something,
+/// so they need not wait until the user has stopped speaking.
+#[derive(Default)]
+pub(crate) struct SearchBox(bool);
+
+impl SearchBox {
+    /// Whether this step still belongs to the search. Enter ends it, and so does any other action.
+    pub fn takes(&mut self, tool: &str, args: &Value) -> bool {
+        let keys = match tool {
+            "hotkey" => extract_hotkey_string(args).to_ascii_lowercase().replace(' ', ""),
+            _ => String::new(),
+        };
+        if matches!(keys.as_str(), "ctrl+k" | "ctrl+l" | "ctrl+f" | "ctrl+t") {
+            self.0 = true;
+            return true;
+        }
+        let searching = self.0;
+        let enters = keys == "enter" || args["press_enter"] == true;
+        self.0 = searching && !enters && matches!(tool, "type_text" | "wait" | "inspect" | "screenshot");
+        searching && (tool == "type_text" && args["id"].is_null() && args["name"].is_null() || keys == "enter")
+    }
+}
+
 fn is_executable_path(raw: &str) -> bool {
     let low = raw.trim().trim_matches('"').to_ascii_lowercase();
     [
@@ -473,6 +496,27 @@ mod tests {
         ] {
             assert!(!waits_for_speech_end(tool, &args, Some(&chat)), "{tool} {args}");
         }
+    }
+
+    #[test]
+    fn opening_a_chat_through_the_search_does_not_wait() {
+        let run = |steps: &[(&str, Value)]| {
+            let mut search = SearchBox::default();
+            steps.iter().map(|(tool, args)| search.takes(tool, args)).collect::<Vec<_>>()
+        };
+        let open = ("hotkey", json!({"keys": "Ctrl+K"}));
+        let name = ("type_text", json!({"text": "Entwurf"}));
+        let enter = ("hotkey", json!({"keys": "enter"}));
+        // The text after Enter is a message, not a search.
+        assert_eq!(
+            run(&[open.clone(), name.clone(), ("wait", json!({"ms": 350})), enter.clone(), name.clone(), enter.clone()]),
+            [true, true, false, true, false, false]
+        );
+        let at_once = ("type_text", json!({"text": "Entwurf", "press_enter": true}));
+        assert_eq!(run(&[open.clone(), at_once.clone(), at_once]), [true, true, false]);
+        // A named field is not the search box, and a click leaves it.
+        assert_eq!(run(&[open.clone(), ("type_text", json!({"id": "e2", "text": "Hallo"}))]), [true, false]);
+        assert_eq!(run(&[open, ("click", json!({"id": "e2"})), name, enter]), [true, false, false, false]);
     }
 
     #[test]
