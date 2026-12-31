@@ -483,8 +483,13 @@ type PointReader = dyn Fn(&str) -> Option<(i32, i32, isize)> + Send + Sync;
 /// Sending, changing and answering wait for this much silence. It is longer than the pause that ends
 /// a sentence, so the recognizer has delivered the last words by then.
 const SETTLED_SILENCE: Duration = Duration::from_millis(1500);
-/// Noise the microphone takes for speech must not block a task forever.
-const LONGEST_SPEECH_WAIT: Duration = Duration::from_secs(12);
+
+#[derive(Default)]
+struct UserSpeech {
+    last_voice: Option<Instant>,
+    /// An utterance is being recorded or decoded, so its words have not arrived yet.
+    open: bool,
+}
 
 /// Coordinates real-time mid-flight steers and instant emergency abort across UI, Voice, UIA, and Agent.
 #[derive(Clone)]
@@ -497,7 +502,7 @@ pub struct SteeringHub {
     intent_generation: Arc<AtomicU64>,
     cancel_notify: Arc<Notify>,
     paused_flag: Arc<AtomicBool>,
-    last_voice: Arc<Mutex<Option<Instant>>>,
+    speech: Arc<Mutex<UserSpeech>>,
     #[cfg(target_os = "linux")]
     task_active: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
@@ -525,7 +530,7 @@ impl SteeringHub {
             intent_generation: Arc::new(AtomicU64::new(0)),
             cancel_notify: Arc::new(Notify::new()),
             paused_flag: Arc::new(AtomicBool::new(false)),
-            last_voice: Arc::new(Mutex::new(None)),
+            speech: Arc::default(),
             #[cfg(target_os = "linux")]
             task_active: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
@@ -605,13 +610,20 @@ impl SteeringHub {
 
     /// The microphone hears the user right now.
     pub fn note_voice(&self) {
-        *self.last_voice.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        let mut speech = self.speech.lock().unwrap_or_else(|e| e.into_inner());
+        *speech = UserSpeech { last_voice: Some(Instant::now()), open: true };
+    }
+
+    /// The last words were sent, or the utterance was dropped.
+    pub fn close_speech(&self) {
+        self.speech.lock().unwrap_or_else(|e| e.into_inner()).open = false;
     }
 
     /// How long the user has to stay silent before the request counts as complete.
     fn missing_silence(&self) -> Option<Duration> {
-        let last = (*self.last_voice.lock().unwrap_or_else(|e| e.into_inner()))?;
-        SETTLED_SILENCE.checked_sub(last.elapsed()).filter(|rest| !rest.is_zero())
+        let speech = self.speech.lock().unwrap_or_else(|e| e.into_inner());
+        let rest = SETTLED_SILENCE.saturating_sub(speech.last_voice?.elapsed());
+        (speech.open || !rest.is_zero()).then_some(rest)
     }
 
     /// The user is speaking or has only just paused.
@@ -619,16 +631,17 @@ impl SteeringHub {
         self.missing_silence().is_some()
     }
 
-    /// Returns at once unless the user is speaking. Stop ends the wait.
-    pub async fn wait_for_silence(&self) {
+    /// Returns at once unless the user is speaking. Stop ends the wait, and so does `limit`, because
+    /// the microphone may take background noise for speech.
+    pub async fn wait_for_silence(&self, limit: Duration) {
         let started = Instant::now();
         while let Some(rest) = self.missing_silence() {
-            if started.elapsed() >= LONGEST_SPEECH_WAIT {
+            let Some(left) = limit.checked_sub(started.elapsed()).filter(|left| !left.is_zero()) else {
                 return;
-            }
+            };
             tokio::select! {
                 _ = self.cancelled() => return,
-                _ = tokio::time::sleep(rest) => {}
+                _ = tokio::time::sleep(rest.max(Duration::from_millis(50)).min(left)) => {}
             }
         }
     }
@@ -712,15 +725,32 @@ fn app_commands_do_not_reach_the_agent_or_cancel_a_task() {
 async fn sending_waits_until_the_user_is_silent() {
     let hub = SteeringHub::new();
     assert!(!hub.is_user_speaking(), "typed requests never wait");
+    let limit = Duration::from_secs(20);
+    hub.note_voice();
+    hub.close_speech();
+    let started = Instant::now();
+    hub.wait_for_silence(limit).await;
+    assert!(started.elapsed() >= SETTLED_SILENCE && !hub.is_user_speaking());
+
+    // Slow decoding: the words are still missing although the room is silent.
+    hub.note_voice();
+    let decoder = hub.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(SETTLED_SILENCE + Duration::from_millis(400)).await;
+        decoder.close_speech();
+    });
+    let started = Instant::now();
+    hub.wait_for_silence(limit).await;
+    assert!(started.elapsed() > SETTLED_SILENCE + Duration::from_millis(300));
+
     hub.note_voice();
     let started = Instant::now();
-    hub.wait_for_silence().await;
-    assert!(started.elapsed() >= SETTLED_SILENCE && !hub.is_user_speaking());
-    hub.note_voice();
+    hub.wait_for_silence(Duration::from_millis(200)).await;
+    assert!(started.elapsed() < SETTLED_SILENCE, "noise must not block forever");
     hub.request_cancel();
     let started = Instant::now();
-    hub.wait_for_silence().await;
-    assert!(started.elapsed() < SETTLED_SILENCE, "Stop must not wait");
+    hub.wait_for_silence(limit).await;
+    assert!(started.elapsed() < Duration::from_millis(200), "Stop must not wait");
 }
 
 #[test]

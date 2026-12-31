@@ -112,6 +112,7 @@ pub(crate) fn approval_label(
 pub(crate) fn waits_for_speech_end(tool: &str, args: &Value, snap: Option<&UiSnapshot>) -> bool {
     match tool {
         "done" | "toggle" | "drag_drop" => true,
+        "window_control" => args["action"] == "close",
         "type_text" | "set_value" => {
             let (id, name) = (args["id"].as_str(), args["name"].as_str());
             let node = if id.is_some() || name.is_some() {
@@ -128,6 +129,7 @@ pub(crate) fn waits_for_speech_end(tool: &str, args: &Value, snap: Option<&UiSna
             let main = keys.rsplit('+').next().unwrap_or_default().trim();
             matches!(main, "enter" | "return" | "delete" | "del" | "backspace" | "bksp")
                 || matches!(keys.replace(' ', "").as_str(), "ctrl+v" | "ctrl+x" | "ctrl+s" | "ctrl+w" | "alt+f4")
+                || approval_label(tool, args, snap, None).is_some()
         }
         "click" | "click_number" | "select" | "expand" => {
             if snap.is_some_and(is_freeform) {
@@ -139,8 +141,13 @@ pub(crate) fn waits_for_speech_end(tool: &str, args: &Value, snap: Option<&UiSna
                 return true;
             }
             let label = name.or_else(|| Some(snap?.find_node(id, None)?.name.as_str()));
-            label.is_some_and(|l| l.trim().to_lowercase().starts_with("submit"))
-                || approval_label(tool, args, snap, None).is_some_and(|label| label != UNLABELED)
+            let commits = |label: &str| {
+                let label = label.trim().to_lowercase();
+                ["submit", "save", "apply", "confirm", "speicher", "anwenden", "übernehmen", "bestätig"]
+                    .iter()
+                    .any(|p| label.starts_with(p))
+            };
+            label.is_some_and(commits) || approval_label(tool, args, snap, None).is_some()
         }
         _ => false,
     }
@@ -438,6 +445,7 @@ mod tests {
         let chat = snap("Chat", vec![
             node("e1", "combo", "Search threads", 0), node("e2", "edit", "Message Anna", 100),
             node("e3", "btn", "Submit message", 200), node("e4", "btn", "Go back", 300), node("e5", "btn", "Senden", 400),
+            node("e6", "btn", "Speichern", 500), node("e7", "btn", "", 600),
         ]);
         for (tool, args) in [
             ("type_text", json!({"id": "e2", "text": "Er hat geantwortet.", "press_enter": true})),
@@ -447,6 +455,9 @@ mod tests {
             ("click", json!({"name": "Submit message"})),
             ("click", json!({"id": "e5"})),
             ("click", json!({"number": 3})),
+            ("click", json!({"id": "e6"})),
+            ("click", json!({"id": "e7"})),
+            ("window_control", json!({"action": "close"})),
             ("done", json!({"summary": "Welche Farben meinst du?"})),
         ] {
             assert!(waits_for_speech_end(tool, &args, Some(&chat)), "{tool} {args}");

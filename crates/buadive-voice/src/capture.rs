@@ -754,6 +754,15 @@ fn start_plain_mic(device: &cpal::Device, dev_name: &str, raw: bool) -> Result<(
     Ok((OpenMic::Shared { _stream: stream }, pcm_rx))
 }
 
+/// Muting or losing the microphone ends the utterance as well.
+struct OpenSpeech<'a>(&'a SteeringHub);
+
+impl Drop for OpenSpeech<'_> {
+    fn drop(&mut self) {
+        self.0.close_speech();
+    }
+}
+
 /// Runs ONE continuous always-listening mic session across unlimited utterances until muted, device-switched, or shutdown.
 #[allow(clippy::too_many_arguments)]
 fn run_continuous_listening(
@@ -800,6 +809,7 @@ fn run_continuous_listening(
     #[cfg(target_os = "linux")]
     let mut partials = PartialCapture { hub, event: None, prepared: false };
     let mut stream_active = false;
+    let _open_speech = OpenSpeech(hub);
     let mut last_partial = String::new();
     let mut speech_frames = 0usize;
     let mut quiet_frames = 0usize;
@@ -1312,6 +1322,7 @@ fn run_continuous_listening(
                 last_voiced_ms = None;
                 last_partial.clear();
                 stream_active = false;
+                hub.close_speech();
                 speech_frames = 0;
                 quiet_frames = 0;
             }

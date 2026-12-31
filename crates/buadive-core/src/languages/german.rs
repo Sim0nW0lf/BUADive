@@ -10,7 +10,7 @@ const GERMAN: &[&str] = &[
     "immer", "ist", "ja", "jetzt", "kann", "kannst", "kein", "keine", "keinen", "können", "leg", "letzte", "letzten",
     "mach", "mal", "mein", "meine", "meinen", "mich", "mir", "mit", "morgen", "muss", "musst", "nach", "nee",
     "nein", "neu", "neue", "neuen", "nicht", "nichts", "noch", "nochmal", "nur", "nächste", "nächsten", "ob", "oben",
-    "oder", "offen", "sag", "schau", "schick", "schon", "schreib", "sehr", "sein", "sich", "sie", "sind", "soll",
+    "oder", "offen", "öffne", "sag", "schau", "schick", "schon", "schreib", "sehr", "sein", "sich", "sie", "sind", "soll",
     "sollst", "sollte", "sondern", "starte", "steht", "und", "uns", "unten", "vom", "von", "vor", "vorher", "warte",
     "warum", "weil", "weiter", "welche", "welchen", "wenn", "wer", "wie", "wieder", "wir", "wird", "wurde", "zeig",
     "zu", "zum", "zur", "zurück",
@@ -27,12 +27,18 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
 
 /// Above zero when the text has more German than English words, below zero the other way round.
 pub fn lean(text: &str) -> i32 {
-    words(text)
-        .map(|w| {
-            i32::from(GERMAN.contains(&w.as_str()) || w.contains(['ä', 'ö', 'ü', 'ß']))
-                - i32::from(ENGLISH.contains(&w.as_str()))
-        })
-        .sum()
+    let (mut german, mut umlauts, mut english) = (0, 0, 0);
+    for w in words(text) {
+        if GERMAN.contains(&w.as_str()) {
+            german += 1;
+        } else if w.contains(['ä', 'ö', 'ü', 'ß']) {
+            umlauts += 1;
+        } else if ENGLISH.contains(&w.as_str()) {
+            english += 1;
+        }
+    }
+    // Turkish and Swedish have umlauts too, so they only count next to a German word.
+    german + if german > 0 { umlauts } else { 0 } - english
 }
 
 /// Words too frequent to say what a sentence is about.
@@ -47,7 +53,7 @@ fn fold(text: &str) -> String {
 /// Matches complete German commands only, so dictated text reaches the model unchanged.
 pub fn command(text: &str) -> Option<String> {
     Some(match fold(text).as_str() {
-        "stopp" | "stop" | "abbrechen" | "abbruch" | "brich ab" | "brich das ab" | "hör auf" | "aufhören" => "stop",
+        "stopp" | "stop" | "brich ab" | "brich das ab" | "hör auf" => "stop",
         "vergiss das" | "vergiss es" | "lass das" | "lass es" | "doch nicht" | "nein doch nicht" | "nein, doch nicht"
         | "hat sich erledigt" | "das hat sich erledigt" => "never mind",
         _ => return None,
@@ -56,6 +62,10 @@ pub fn command(text: &str) -> Option<String> {
 
 /// The command, also as an opening: "Vergiss das, öffne Chrome". "Vergiss das nicht" stays as it is.
 pub fn interpret(raw: &str) -> Option<String> {
+    // Not a `command`, because that one acts on the first words of "Abbrechen anklicken" already.
+    if matches!(fold(raw).as_str(), "abbrechen" | "abbruch" | "aufhören") {
+        return Some("stop".into());
+    }
     command(raw).or_else(|| {
         let (lead, rest) = raw.split_once([',', '.'])?;
         (command(lead).as_deref() == Some("never mind") && !rest.trim().is_empty())
@@ -66,11 +76,11 @@ pub fn interpret(raw: &str) -> Option<String> {
 /// The recognizer ends a broken-off sentence with dots, or it stops at a word that needs another one.
 pub fn is_unfinished(raw: &str) -> bool {
     let text = raw.trim();
-    if text.ends_with("...") || text.ends_with('…') {
-        return lean(text) >= 0;
-    }
     if text.ends_with('?') || lean(text) <= 0 {
         return false;
+    }
+    if text.ends_with("...") || text.ends_with('…') {
+        return true;
     }
     let text = fold(text);
     text.ends_with(" am besten")
@@ -133,6 +143,7 @@ mod tests {
         for (text, want) in [
             ("Stopp!", Some("stop")),
             ("Brich ab.", Some("stop")),
+            ("Abbrechen", Some("stop")),
             ("Vergiss das.", Some("never mind")),
             ("Vergiss das, öffne Chrome", Some("never mind, öffne chrome")),
             ("Vergiss das nicht", None),
@@ -143,11 +154,17 @@ mod tests {
     }
 
     #[test]
+    fn umlauts_alone_are_not_german() {
+        assert!(lean("Görüntü ayarlarını aç") <= 0 && lean("Öffne die Übersicht") > 1);
+        assert!(command("Abbrechen").is_none(), "may be the start of a longer sentence");
+    }
+
+    #[test]
     fn broken_off_sentences_wait_for_the_rest() {
         for text in ["Frag mal Anna, ob das...", "Er soll am besten", "Du sollst…", "Sag ihm, dass"] {
             assert!(is_unfinished(text), "{text}");
         }
-        for text in ["Logg mich da ein", "Öffne die Übersicht.", "Läuft das noch?", "Open the...", "Mach das Fenster zu"] {
+        for text in ["Logg mich da ein", "Öffne die Übersicht.", "Läuft das noch?", "Open the...", "Scroll down...", "Mach das Fenster zu"] {
             assert!(!is_unfinished(text), "{text}");
         }
     }

@@ -830,6 +830,9 @@ impl AgentHarness {
         #[cfg(target_os = "linux")]
         let mut cookie_opened = false;
 
+        // A sentence that stays incomplete is waited for once, not in every round.
+        let mut waited_for_rest = String::new();
+        let mut speech_patience = SPEECH_PATIENCE;
         let mut escalation = crate::model_profile::EscalationTracker::new(2);
         let mut planned_ahead = false;
         let mut drawing_turns = 0;
@@ -1311,6 +1314,7 @@ impl AgentHarness {
             // Wait locally for a missing object instead of sending an incomplete drawing
             // prompt and burning model turns inspecting an unchanged window.
             while matches!(input.source, SteerSource::VoiceFinal | SteerSource::VoicePartial)
+                && waited_for_rest != input.text
                 && (agenda::unfinished_request(&input.text)
                     || (!input.is_final && last_snap.as_ref().is_some_and(|s|
                         crate::local::competing_menu_scopes(&input.text, s)))) {
@@ -1331,6 +1335,7 @@ impl AgentHarness {
                             final_summary = "Which of the matching controls should I open?".into();
                             break 'planning;
                         }
+                        waited_for_rest = input.text.clone();
                         break;
                     },
                 }
@@ -3560,7 +3565,7 @@ impl AgentHarness {
                         #[cfg(not(target_os = "linux"))]
                         let game_direction = false;
                         if s_act.is_consequential
-                            || self.hub.is_user_speaking() && crate::consent::waits_for_speech_end(
+                            || is_spoken(&input) && self.hub.is_user_speaking() && crate::consent::waits_for_speech_end(
                                 &s_act.step.tool, &s_act.step.args, last_snap.as_ref())
                             || violates_draft_hold(&input.text, &s_act.step.tool, &s_act.step.args)
                             || streamed_in_turn >= MAX_STREAMED_CHAIN
@@ -4239,12 +4244,21 @@ impl AgentHarness {
                         recovery_note = "[GAME NOT OVER]: The Chess game is STILL ACTIVE (no Rematch / Checkmate / Game Over popup in DOM yet)! Do NOT claim checkmate early — inspect the live board image & move list and play your next move IMMEDIATELY!".into();
                         continue;
                     }
-                    if pinned_hwnd.is_none() && self.hub.is_user_speaking() {
-                        if let Some(change) = self.hear_out(&run_id, step, steer_rx, &mut pending, &mut input,
-                            &mut committed_prefix, &mut steer_notes).await
+                    if pinned_hwnd.is_none() && is_spoken(&input) && self.hub.is_user_speaking() {
+                        match self.hear_out(&run_id, step, steer_rx, &mut pending, &mut input,
+                            &mut committed_prefix, &mut steer_notes, &mut speech_patience).await
                         {
-                            transition = Some(change);
-                            continue 'planning;
+                            // The answer is ready, so a new topic starts after it instead of replacing it.
+                            Some(Change::Interrupt(next) | Change::Replace(next))
+                                if !is_clarification_or_incomplete(&summary) =>
+                            {
+                                pending.push(Paused::next(next));
+                            }
+                            Some(change) => {
+                                transition = Some(change);
+                                continue 'planning;
+                            }
+                            None => {}
                         }
                         if self.hub.is_cancelled() {
                             continue 'planning;
@@ -4256,8 +4270,8 @@ impl AgentHarness {
                     // If a new user voice/text steer arrived during this turn, don't finish early!
                     if let Some(st_ev) = interrupted_by_steer.take() {
                         recovery_note = format!(
-                            "User just added more instruction mid-flight: \"{}\". Continue fulfilling the updated goal.",
-                            st_ev.text
+                            "User just added more instruction mid-flight: \"{}\". Your answer \"{}\" was not shown yet, so keep what still applies. Continue fulfilling the updated goal.",
+                            st_ev.text, summary.trim()
                         );
                         continue;
                     }
@@ -4945,14 +4959,26 @@ impl AgentHarness {
                                 }
                             }
                         }
-                        if pinned_hwnd.is_none()
-                            && crate::consent::waits_for_speech_end(&planned.tool, &planned.args, last_snap.as_ref())
+                        // IDs come from the screen the steps were planned on, which may have changed since.
+                        if pinned_hwnd.is_none() && is_spoken(&input)
+                            && [last_snap.as_ref(), pre_batch_snap.as_ref()].into_iter().any(|snap| {
+                                crate::consent::waits_for_speech_end(&planned.tool, &planned.args, snap)
+                            })
                         {
-                            if let Some(change) = self.hear_out(&run_id, step, steer_rx, &mut pending, &mut input,
-                                &mut committed_prefix, &mut steer_notes).await
+                            match self.hear_out(&run_id, step, steer_rx, &mut pending, &mut input,
+                                &mut committed_prefix, &mut steer_notes, &mut speech_patience).await
                             {
-                                transition = Some(change);
-                                continue 'planning;
+                                Some(Change::Interrupt(next) | Change::Replace(next))
+                                    if planned.tool == "done"
+                                        && !planned.args["summary"].as_str().is_some_and(is_clarification_or_incomplete) =>
+                                {
+                                    pending.push(Paused::next(next));
+                                }
+                                Some(change) => {
+                                    transition = Some(change);
+                                    continue 'planning;
+                                }
+                                None => {}
                             }
                             // The step was planned before the user finished the sentence.
                             plan_revised |= agenda::norm_words(&planned_for.text) != agenda::norm_words(&input.text);
@@ -6258,11 +6284,7 @@ impl AgentHarness {
                 queued.word_count = goal.split_whitespace().count();
                 queued.stable_prefix.clear();
                 queued.provisional_tail.clear();
-                pending.insert(0, Paused {
-                    queued: true, record: None, input: queued, status: PausedTaskStatus::new(&goal),
-                    prefix: String::new(), actions: Vec::new(), last_result: String::new(),
-                    window: None, verify: false, passes: 0, round: 0, created_at: Instant::now(),
-                });
+                pending.insert(0, Paused::next(queued));
                 self.live_status.write().set_paused_tasks(pending);
                 self.traces.push_event(run_id, TraceEvent::new(step,
                     TraceEventKind::WordSteer, "Queued follow-up", goal));
@@ -6283,10 +6305,14 @@ impl AgentHarness {
         input: &mut SteerEvent,
         committed_prefix: &mut String,
         notes: &mut Vec<String>,
+        patience: &mut Duration,
     ) -> Option<Change> {
+        let before = agenda::norm_words(&input.text);
         if self.hub.is_user_speaking() {
             self.live_status.write().activity = Activity::Watching;
-            self.hub.wait_for_silence().await;
+            let started = Instant::now();
+            self.hub.wait_for_silence(*patience).await;
+            *patience = patience.saturating_sub(started.elapsed());
         }
         while let Ok(ev) = steer_rx.try_recv() {
             if !ev.is_user_intent()
@@ -6300,6 +6326,9 @@ impl AgentHarness {
                 return Some(change);
             }
             self.apply_steer_event(run_id, step, &ev, input, committed_prefix, notes);
+        }
+        if before != agenda::norm_words(&input.text) {
+            *patience = SPEECH_PATIENCE;
         }
         None
     }
@@ -6366,6 +6395,14 @@ impl AgentHarness {
             }
         }
     }
+}
+
+/// One utterance is cut off after 29 seconds. Beyond that, the microphone hears something else, and
+/// the rest of the request must not wait for it again.
+const SPEECH_PATIENCE: Duration = Duration::from_secs(30);
+
+fn is_spoken(input: &SteerEvent) -> bool {
+    matches!(input.source, SteerSource::VoiceFinal | SteerSource::VoicePartial)
 }
 
 enum PendingSpeechWake {

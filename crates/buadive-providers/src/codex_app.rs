@@ -746,19 +746,13 @@ impl WarmCodexClient {
                 }
             }
 
-            let turn_timeout = if matches!(req.effort, ReasoningEffort::None | ReasoningEffort::Low)
-                && req.images.is_empty()
-            {
-                Duration::from_secs(24)
-            } else {
-                TURN_TIMEOUT
-            };
+            // The time before the first lookup counts as well, so there is no shorter limit for low effort.
             let mut done_rx = done_rx;
-            let mut wait_res = tokio::time::timeout(turn_timeout, &mut done_rx).await;
+            let mut wait_res = tokio::time::timeout(TURN_TIMEOUT, &mut done_rx).await;
             let uses_mcp = self.active_turn.lock().await.as_ref()
                 .is_some_and(|active| active.thread_id == thread_id && active.uses_mcp);
             if wait_res.is_err() && uses_mcp {
-                wait_res = tokio::time::timeout(LOOKUP_TURN_TIMEOUT - turn_timeout, &mut done_rx).await;
+                wait_res = tokio::time::timeout(LOOKUP_TURN_TIMEOUT - TURN_TIMEOUT, &mut done_rx).await;
             }
             let done = match wait_res {
                 Ok(Ok(d)) => d,
@@ -773,7 +767,7 @@ impl WarmCodexClient {
                     self.turn_done_notify.notify_waiters();
                     let _ = collector.await;
                     self.shutdown().await;
-                    let limit = if uses_mcp { LOOKUP_TURN_TIMEOUT } else { turn_timeout };
+                    let limit = if uses_mcp { LOOKUP_TURN_TIMEOUT } else { TURN_TIMEOUT };
                     return Err(anyhow!("Codex took more than {} seconds to respond", limit.as_secs()));
                 }
             };

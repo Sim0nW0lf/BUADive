@@ -19,6 +19,17 @@ pub(crate) struct Paused {
     pub created_at: std::time::Instant,
 }
 
+impl Paused {
+    /// A request that starts when the current one is finished.
+    pub fn next(input: SteerEvent) -> Self {
+        Self {
+            queued: true, record: None, status: PausedTaskStatus::new(&input.text), input,
+            prefix: String::new(), actions: Vec::new(), last_result: String::new(),
+            window: None, verify: false, passes: 0, round: 0, created_at: std::time::Instant::now(),
+        }
+    }
+}
+
 /// Explicit follow-ups wait for successful completion. Never silently queue
 /// destructive instructions, corrections, or a revision of the active utterance.
 pub(crate) fn queued_goal(active: &SteerEvent, ev: &SteerEvent) -> Option<String> {
