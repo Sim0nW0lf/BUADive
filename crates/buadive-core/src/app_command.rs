@@ -1,4 +1,5 @@
-//! Spoken or typed commands that control BUA Dive itself, in English, Indonesian, Romanian and French.
+//! Spoken or typed commands that control BUA Dive itself, in English, Indonesian, Romanian,
+//! French, Russian and Chinese.
 //!
 //! Only an utterance made up entirely of known commands and polite filler matches, so "stop
 //! listening to music" and "hide the notch and open YouTube" still go to the model.
@@ -199,6 +200,12 @@ fn scan(raw: &str) -> Scan {
 
 /// The app commands in a complete utterance, in order, or `None` if it asks for anything else.
 pub fn parse(raw: &str) -> Option<Vec<AppCommand>> {
+    if let Some(cmds) = crate::chinese::app_commands(raw) {
+        return Some(cmds);
+    }
+    if let Some(cmds) = crate::russian::app_commands(raw) {
+        return Some(cmds);
+    }
     let scan = scan(raw);
     (scan.rest.is_empty() && !scan.dangling && !scan.commands.is_empty()).then_some(scan.commands)
 }
@@ -206,6 +213,9 @@ pub fn parse(raw: &str) -> Option<Vec<AppCommand>> {
 /// Whether unfinished speech could still turn out to be only app commands. Until that is settled
 /// it must not start a task, and "stop listening" must not act before "... to music" is heard.
 pub fn may_become(raw: &str) -> bool {
+    if crate::chinese::may_become_app_command(raw) || crate::russian::may_become_app_command(raw) {
+        return true;
+    }
     let scan = scan(raw);
     if scan.rest.is_empty() {
         return raw.chars().any(char::is_alphanumeric);
@@ -266,6 +276,23 @@ mod tests {
             ("Cache le notch", vec![HideNotch]),
             ("Affiche l'encoche", vec![ShowNotch]),
             ("Ouvre tes paramètres", vec![OpenWindow]),
+            ("停止监听。", vec![StopListening]),
+            ("请隐藏灵动岛", vec![HideNotch]),
+            ("停止监听并隐藏灵动岛", vec![StopListening, HideNotch]),
+            ("显示灵动岛", vec![ShowNotch]),
+            ("Перестань слушать.", vec![StopListening]),
+            ("Пожалуйста, выключи микрофон.", vec![StopListening]),
+            ("Можешь скрыть вырез?", vec![HideNotch]),
+            ("Покажи островок", vec![ShowNotch]),
+            ("Открой BUA Dive.", vec![OpenWindow]),
+            ("Открой буа дайв", vec![OpenWindow]),
+            ("Открой главное окно", vec![OpenWindow]),
+            ("Скрой ответ.", vec![HideOutput]),
+            ("Перестань говорить", vec![StopSpeaking]),
+            ("Тихо!", vec![StopSpeaking]),
+            ("Перестань слушать и скрой вырез", vec![StopListening, HideNotch]),
+            ("Перестань слушать, а потом скрой вырез.", vec![StopListening, HideNotch]),
+            ("Скрой вырез, потом перестань слушать", vec![HideNotch, StopListening]),
         ] {
             assert_eq!(parse(text), Some(want), "{text}");
             assert!(may_become(text), "{text}");
@@ -307,6 +334,13 @@ mod tests {
             "Stop listening and",
             "Aktiviere den Ruhezustand",
             "Bitte öffne YouTube",
+            "Не скрывай вырез",
+            "Не выключай микрофон",
+            "Перестань слушать музыку",
+            "Скрой вырез и открой YouTube",
+            "Скрой панель задач",
+            "Открой калькулятор",
+            "Перестань слушать и",
         ] {
             assert_eq!(parse(text), None, "{text}");
         }
@@ -314,12 +348,14 @@ mod tests {
 
     #[test]
     fn unfinished_app_commands_are_recognised_without_holding_back_other_requests() {
-        for text in ["Hide", "Hide the no", "Could you ask the app", "Stop listening and hide the", "Hide the notch for", "Berhenti dengerin dan"] {
+        for text in ["Hide", "Hide the no", "Could you ask the app", "Stop listening and hide the", "Hide the notch for", "Berhenti dengerin dan",
+            "Скрой выр", "Перестань слушать и", "Можешь выкл", "Открой буа"] {
             assert!(may_become(text), "{text}");
         }
         for text in ["", "Open YouTube", "Open calculator", "Close the tab", "Scroll down", "Show me the weather",
             "Stop listening to music", "Hide the notch and open YouTube", "Buka YouTube", "Can you find",
-            "Deschide YouTube", "Oprește muzica", "Arată-mi vremea"] {
+            "Deschide YouTube", "Oprește muzica", "Arată-mi vremea",
+            "Открой калькулятор", "Не скрывай вырез", "Не выключай микрофон", "Перестань слушать музыку", "Скрой вырез и открой YouTube"] {
             assert!(!may_become(text), "{text}");
         }
     }

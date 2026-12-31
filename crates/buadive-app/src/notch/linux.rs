@@ -1,3 +1,4 @@
+// not Bend: upstream Rust event adapter for the GTK notch.
 #[path = "control.rs"]
 mod control;
 use super::*;
@@ -19,6 +20,7 @@ const IDLE_CHECK: Duration = Duration::from_millis(1500);
 pub(super) struct Window;
 
 enum Input {
+    Scale(u32),
     Wake,
     Toggle,
     Lens,
@@ -51,12 +53,13 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         tracing::warn!("Compositor controls unavailable: {e}");
     }
     let (open_companion, quit) = (Arc::clone(&shared.open_companion), Arc::clone(&shared.quit));
+    let lang = shared.config.read().ui_language;
     let logo = include_bytes!(concat!(env!("OUT_DIR"), "/logo.rgba")).to_vec();
     let spec = TraySpec::new("buadive", "BUA Dive", TrayIcon::rgba(256, 256, logo))
-        .tooltip("BUA Dive · Click to toggle the mic · Right-click to open or quit")
+        .tooltip(tr(lang, "BUA Dive · Click to toggle the mic · Right-click to open or quit"))
         .menu(vec![
-            TrayItem::action(TrayCommand::Open.id().to_string(), "Open BUA Dive"),
-            TrayItem::action(TrayCommand::Quit.id().to_string(), "Quit BUA Dive"),
+            TrayItem::action(TrayCommand::Open.id().to_string(), tr(lang, "Open BUA Dive")),
+            TrayItem::action(TrayCommand::Quit.id().to_string(), tr(lang, "Quit BUA Dive")),
         ]);
     let tray = Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => send(Input::Toggle),
@@ -82,6 +85,11 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
                 .unwrap_or_default()
         };
         match kind {
+            "scale" => {
+                if let Some(scale) = words.next().and_then(|s| s.parse::<u32>().ok()) {
+                    send(Input::Scale(scale.max(1)));
+                }
+            }
             "hover" => send(Input::Hover(num(), num())),
             "down" => send(Input::Button(ButtonPhase::Down, num(), num())),
             "up" => send(Input::Button(ButtonPhase::Up, num(), num())),
@@ -105,9 +113,6 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(input) => handle(input),
             Err(RecvTimeoutError::Timeout) => {
-                if let Some(st) = state_slot().lock().as_mut() {
-                    st.scale = 1.0;
-                }
                 next_check = Instant::now() + IDLE_CHECK;
                 if animating {
                     next_frame = Instant::now() + FRAME;
@@ -123,6 +128,12 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
 
 fn handle(input: Input) {
     match input {
+        Input::Scale(scale) => {
+            if let Some(st) = state_slot().lock().as_mut() {
+                st.scale = scale as f32;
+                ensure_timer(Window, st, true);
+            }
+        }
         Input::Stop => {
             if let Some(st) = state_slot().lock().as_mut() {
                 st.shared.hub.request_cancel();
@@ -191,9 +202,9 @@ pub(super) fn hide(_: Window) {
 }
 pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, lift: f32, bottom: bool) {
     if let Some(p) = PANEL.get() {
-        let gap = (FLOATING_GAP * scale * lift).round() as i32;
+        let gap = (FLOATING_GAP * lift).round() as i32;
         // Horizontal placement is always centered. The first field selects the edge.
-        p.present(i32::from(bottom), gap, frame, 1.0)
+        p.present_scaled(i32::from(bottom), gap, frame, scale, 1.0)
     }
 }
 fn parse_hotkey(spec: &str) -> Result<Shortcut> {

@@ -4,7 +4,7 @@ use anyhow::{anyhow, Context, Result};
 use buadive_core::{ProviderKind, ReasoningEffort};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -21,11 +21,61 @@ struct StandbySession {
     effort: ReasoningEffort,
 }
 
+const ANTIGRAVITY_AGENT: &str = r#"---
+name: buadive
+description: BUA Dive desktop assistant
+mainAgent: true
+subagent: false
+inheritCustomizations: false
+inheritMcp: false
+---
+
+# Instructions
+Follow the desktop assistant instructions provided by BUA Dive.
+"#;
+
+// A workspace agent opts out of prompt inheritance without redirecting the CLI's
+// OAuth store or the GEMINI_HOME selected by account_env. Keep it alive for
+// every session/new, including standby and compaction sessions.
+enum AcpWorkspace {
+    Default(PathBuf),
+    IsolatedAntigravity(tempfile::TempDir),
+}
+
+impl AcpWorkspace {
+    fn new(kind: &ProviderKind, isolated: bool) -> Result<Self> {
+        if isolated && matches!(kind, ProviderKind::Antigravity) {
+            let dir = tempfile::Builder::new().prefix("buadive-agy-").tempdir()?;
+            let agents = dir.path().join(".agents/agents");
+            std::fs::create_dir_all(&agents)?;
+            std::fs::write(agents.join("buadive.md"), ANTIGRAVITY_AGENT)?;
+            return Ok(Self::IsolatedAntigravity(dir));
+        }
+        let cwd = std::env::temp_dir().join("buadive-acp-cwd");
+        std::fs::create_dir_all(&cwd)?;
+        Ok(Self::Default(cwd))
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            Self::Default(cwd) => cwd,
+            Self::IsolatedAntigravity(dir) => dir.path(),
+        }
+    }
+
+    fn args(&self) -> &'static [&'static str] {
+        match self {
+            Self::Default(_) => &["acp"],
+            Self::IsolatedAntigravity(_) => &["acp", "--agent", "buadive"],
+        }
+    }
+}
+
 /// Persistent warm JSON-RPC 2.0 ACP client (e.g. `agy acp`, `opencode acp`, `cursor-agent acp`).
 /// Keeps the child process, auth, AND a pre-configured standby session warm for 0ms first-turn setup!
 pub struct WarmAcpClient {
     kind: ProviderKind,
-    cwd: PathBuf,
+    workspace: AcpWorkspace,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
     session_streams: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TurnDelta>>>>,
@@ -45,14 +95,20 @@ pub struct WarmAcpClient {
 
 impl WarmAcpClient {
     pub async fn connect(kind: ProviderKind, account: Option<uuid::Uuid>) -> Result<Self> {
+        Self::connect_with_isolation(kind, account, false).await
+    }
+
+    pub(crate) async fn connect_with_isolation(
+        kind: ProviderKind,
+        account: Option<uuid::Uuid>,
+        isolated: bool,
+    ) -> Result<Self> {
         let cmd_name = command_for_provider(&kind);
         let exe = resolve_executable(cmd_name)
             .ok_or_else(|| anyhow!("CLI '{}' not found in PATH", cmd_name))?;
-        let cwd = std::env::temp_dir().join("buadive-acp-cwd");
-        let _ = std::fs::create_dir_all(&cwd);
-
-        let mut cmd = spawn_cli_command(&exe, &["acp"]);
-        cmd.current_dir(&cwd)
+        let workspace = AcpWorkspace::new(&kind, isolated)?;
+        let mut cmd = spawn_cli_command(&exe, workspace.args());
+        cmd.current_dir(workspace.path())
             .env_clear()
             .envs(account_env(&kind, account)?)
             .stdin(Stdio::piped())
@@ -202,7 +258,7 @@ impl WarmAcpClient {
 
         let mut client = Self {
             kind: kind.clone(),
-            cwd,
+            workspace,
             stdin,
             pending,
             session_streams,
@@ -246,6 +302,10 @@ impl WarmAcpClient {
         }
 
         Ok(client)
+    }
+
+    pub(crate) fn is_isolated(&self) -> bool {
+        matches!(self.workspace, AcpWorkspace::IsolatedAntigravity(_))
     }
 
     pub async fn is_alive(&self) -> bool {
@@ -417,7 +477,7 @@ impl WarmAcpClient {
         update_active_state: bool,
     ) -> Result<(String, Value)> {
         let mut params = json!({
-            "cwd": self.cwd.to_string_lossy(),
+            "cwd": self.workspace.path().to_string_lossy(),
             "mcpServers": []
         });
         if matches!(self.kind, ProviderKind::Antigravity)
@@ -904,4 +964,29 @@ fn infer_effort_from_model(model: &str) -> Option<ReasoningEffort> {
     } else {
         None
     }
+}
+
+#[cfg(test)]
+#[test]
+fn isolation_uses_a_private_workspace_agent_only_for_antigravity() -> Result<()> {
+    let default = AcpWorkspace::new(&ProviderKind::Antigravity, false)?;
+    assert_eq!(default.args(), ["acp"]);
+    for kind in [ProviderKind::Cursor, ProviderKind::Kiro, ProviderKind::OpenCode] {
+        assert_eq!(AcpWorkspace::new(&kind, true)?.args(), ["acp"]);
+    }
+    let workspace = AcpWorkspace::new(&ProviderKind::Antigravity, true)?;
+    assert_eq!(workspace.args(), ["acp", "--agent", "buadive"]);
+    let path = workspace.path().join(".agents/agents/buadive.md");
+    let agent = std::fs::read_to_string(&path)?;
+    for line in [
+        "name: buadive",
+        "mainAgent: true",
+        "inheritCustomizations: false",
+        "inheritMcp: false",
+    ] {
+        assert!(agent.lines().any(|l| l == line), "missing {line}");
+    }
+    drop(workspace);
+    assert!(!path.exists());
+    Ok(())
 }

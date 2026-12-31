@@ -461,6 +461,22 @@ async fn account_status(
         }
     }
 
+    // OpenAI-compatible BYOK gateways (Groq) and local servers (LM Studio, Ollama)
+    // publish their real model list on `GET {base}/models`.
+    if live_discover && kind == ProviderKind::OpenAiByok {
+        let cfg = buadive_core::AppConfig::load();
+        let api = cfg.account(&kind).filter(|a| a.kind.is_byok()).map_or(&cfg.byok, |a| &a.api);
+        let base = crate::byok::openai_base(&api.openai_base_url).to_string();
+        let key = api.openai_api_key.trim().to_string();
+        // Local servers need no key; remote gateways need one before probing.
+        if !key.is_empty() || is_loopback_base(&base) {
+            if let Some(live) = probe_openai_compat_models(&base, &key).await {
+                models = live;
+                source = "API".to_string();
+            }
+        }
+    }
+
     ProviderStatus {
         id: kind.id().to_string(),
         label: kind.display_name().to_string(),
@@ -511,6 +527,73 @@ async fn probe_live_models(kind: &ProviderKind, exe: &Path, id: Option<uuid::Uui
         ProviderKind::Codex => probe_codex_models(exe, id).await,
         _ => Ok(None),
     }
+}
+
+/// Local OpenAI-compatible servers (LM Studio, Ollama) serve `/v1` on loopback and
+/// need no API key to list their models.
+fn is_loopback_base(base: &str) -> bool {
+    reqwest::Url::parse(base)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| {
+            h == "127.0.0.1" || h == "localhost" || h == "[::1]" || h == "::1" || h == "0.0.0.0"
+        })
+}
+
+/// Fetches the live model list from an OpenAI-compatible endpoint (`GET {base}/models`).
+/// Serves BYOK gateways such as Groq and local LM Studio / Ollama servers, which would
+/// otherwise fall back to OpenAI-hosted model names.
+///
+/// Speech, embedding and moderation models are skipped because they cannot serve
+/// chat completions. Returns `None` (and keeps the preset list) on any failure.
+pub async fn probe_openai_compat_models(base: &str, key: &str) -> Option<Vec<ModelInfo>> {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .ok()?;
+    let mut probe = http
+        .get(format!("{}/models", base.trim_end_matches('/')))
+        .header("User-Agent", crate::byok::buadive_user_agent());
+    let key = key.trim();
+    if !key.is_empty() {
+        probe = probe.bearer_auth(key);
+    }
+    let resp = probe.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: Value = resp.json().await.ok()?;
+    let mut ids: Vec<String> = json
+        .get("data")
+        .and_then(|d| d.as_array())
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| r.get("id").and_then(|v| v.as_str()))
+                .filter(|id| {
+                    let id = id.to_ascii_lowercase();
+                    !["whisper", "tts", "embed", "guard", "rerank", "safety", "moderation"]
+                        .iter()
+                        .any(|needle| id.contains(needle))
+                })
+                .map(|id| id.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() {
+        return None;
+    }
+    Some(
+        ids.iter()
+            .map(|id| ModelInfo {
+                id: id.clone(),
+                name: id.clone(),
+                description: String::new(),
+                supported_efforts: Vec::new(),
+            })
+            .collect(),
+    )
 }
 
 async fn probe_acp_models(kind: &ProviderKind, exe: &Path, id: Option<uuid::Uuid>) -> Result<Option<Vec<ModelInfo>>, anyhow::Error> {
@@ -591,6 +674,21 @@ pub fn read_opencode_preferred_models_from(home: &Path) -> Vec<String> {
         if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
             if let Some(m) = v.get("model").and_then(|m| m.as_str()) {
                 push_unique(m.to_string());
+            }
+            // Local OpenAI-compatible backends often have no auth or recent-model entry.
+            if let Some(providers) = v.get("provider").and_then(Value::as_object) {
+                for (provider, entry) in providers {
+                    if v["disabled_providers"].as_array().is_some_and(|ids| ids.iter().any(|id| id == provider.as_str()))
+                        || v["enabled_providers"].as_array().is_some_and(|ids| !ids.iter().any(|id| id == provider.as_str()))
+                    {
+                        continue;
+                    }
+                    if let Some(models) = entry.get("models").and_then(Value::as_object) {
+                        for model in models.keys() {
+                            push_unique(format!("{provider}/{model}"));
+                        }
+                    }
+                }
             }
         }
     }
@@ -895,6 +993,64 @@ mod tests {
         }));
     }
 
+    #[tokio::test]
+    async fn openai_compat_model_probe_lists_servable_chat_models() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = r#"{"data":[
+            {"id":"whisper-large-v3-turbo"},
+            {"id":"llama-3.3-70b-versatile"},
+            {"id":"llama-3.1-8b-instant"},
+            {"id":"llama-3.3-70b-versatile"},
+            {"id":"playground-gemma-multi"}
+        ]}"#;
+        let req_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+            req
+        });
+
+        let models = probe_openai_compat_models(&format!("http://{addr}"), "")
+            .await
+            .expect("models");
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["llama-3.1-8b-instant", "llama-3.3-70b-versatile", "playground-gemma-multi"]
+        );
+        // A keyless local probe must not carry any Authorization header.
+        let req = req_task.await.unwrap();
+        assert!(req.starts_with("get /models"));
+        assert!(!req.contains("authorization"));
+    }
+
+    #[tokio::test]
+    async fn openai_compat_model_probe_fails_closed_on_http_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap_or(0);
+            let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        assert!(probe_openai_compat_models(&format!("http://{addr}"), "gsk_missing").await.is_none());
+    }
+
     #[cfg(not(windows))]
     #[tokio::test]
     async fn known_outdated_cli_stays_flagged_until_a_supported_version_is_confirmed() {
@@ -1046,6 +1202,17 @@ mod tests {
         assert_eq!(models[1].id, "gemini-4-carbon");
         assert_eq!(models[1].supported_efforts, vec!["medium"]);
         assert!(models[2].supported_efforts.is_empty());
+    }
+
+    #[test]
+    fn opencode_local_models_do_not_require_an_auth_entry() {
+        let dir = std::env::temp_dir().join(format!("buadive-local-{}", uuid::Uuid::new_v4()));
+        let cfg = dir.join(".config/opencode");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("opencode.json"), r#"{"disabled_providers":["off"],
+            "provider":{"ollama":{"models":{"local":{}}},"off":{"models":{"hidden":{}}}}}"#).unwrap();
+        assert_eq!(read_opencode_preferred_models_from(&dir), ["ollama/local"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

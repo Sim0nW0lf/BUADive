@@ -113,25 +113,55 @@ pub fn upsert_mcp_config(path: &Path, exe_path: &Path, dry_run: bool) -> Result<
 /// Registers BUA Dive with `codex mcp add`, which also honors `CODEX_HOME`.
 fn connect_codex(exe: &Path, dry_run: bool) -> Result<()> {
     let exe = exe.to_string_lossy();
+    let codex = buadive_providers::resolve_executable("codex")
+        .ok_or_else(|| anyhow!("Codex CLI not found. Install it, then run `buadive connect codex`"))?;
+    // `mcp get` fails the same way for a missing entry and an unreadable config, the list does not.
+    if codex_has_buadive(&run_codex(&codex, &["mcp", "list", "--json"])?, &exe)? {
+        println!("Codex is already connected");
+        return Ok(());
+    }
     if dry_run {
         println!("[dry-run] Would run: codex mcp add buadive -- \"{exe}\" mcp\n");
         return Ok(());
     }
-    let codex = buadive_providers::resolve_executable("codex")
-        .ok_or_else(|| anyhow!("Codex CLI not found. Install it, then run `buadive connect codex`"))?;
-    // Adding the server again would drop settings such as `default_tools_approval_mode`.
-    let current = Command::new(&codex).args(["mcp", "get", "buadive", "--json"]).output()?;
-    let current: Value = serde_json::from_slice(&current.stdout).unwrap_or_default();
-    if current["transport"]["command"] == *exe && current["transport"]["args"] == json!(["mcp"]) {
-        println!("Codex is already connected");
-        return Ok(());
-    }
-    let added = Command::new(&codex).args(["mcp", "add", "buadive", "--", &*exe, "mcp"]).output()?;
-    if !added.status.success() {
-        return Err(anyhow!("`codex mcp add` failed: {}", String::from_utf8_lossy(&added.stderr).trim()));
-    }
+    run_codex(&codex, &["mcp", "add", "buadive", "--", &exe, "mcp"])?;
     println!("Connected Codex (command: {exe} mcp)");
     Ok(())
+}
+
+fn run_codex(codex: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let output = Command::new(codex).args(args).output().context("Could not start the Codex CLI")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!("`codex {}` failed: {}", args.join(" "), stderr.trim()));
+    }
+    Ok(output.stdout)
+}
+
+/// Reads `codex mcp list --json`. Only a readable list without `buadive` counts as not connected,
+/// because `codex mcp add` replaces an existing entry with all its settings.
+fn codex_has_buadive(list: &[u8], exe: &str) -> Result<bool> {
+    #[derive(serde::Deserialize)]
+    struct Server {
+        name: String,
+        enabled: Option<bool>,
+        transport: Value,
+    }
+    let servers: Vec<Server> = serde_json::from_slice(list)
+        .context("Could not read the answer of `codex mcp list --json`, so nothing was changed")?;
+    let Some(server) = servers.into_iter().find(|server| server.name == "buadive") else {
+        return Ok(false);
+    };
+    if server.enabled != Some(false)
+        && server.transport["command"] == exe
+        && server.transport["args"] == json!(["mcp"])
+    {
+        return Ok(true);
+    }
+    Err(anyhow!(
+        "Codex already has a `buadive` entry that is disabled or starts something else, so nothing was changed. \
+         See it with `codex mcp get buadive --json`. To replace it, run `codex mcp remove buadive` and connect again"
+    ))
 }
 
 pub fn run_connect(client_arg: &str, dry_run: bool) -> Result<()> {
@@ -147,7 +177,7 @@ pub fn run_connect(client_arg: &str, dry_run: bool) -> Result<()> {
         let Some(cfg_path) = client.json_config_in(&home) else {
             match connect_codex(&exe, dry_run) {
                 // `connect all` goes on with the other clients.
-                Err(err) if !only_one => eprintln!("Skipped Codex: {err}"),
+                Err(err) if !only_one => eprintln!("Skipped Codex: {err:#}"),
                 result => result?,
             }
             continue;
@@ -175,6 +205,38 @@ pub fn run_connect(client_arg: &str, dry_run: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_entry_is_only_added_when_the_list_clearly_lacks_it() {
+        let exe = r"C:\Program Files\BUA Dive\buadive.exe";
+        let list = |enabled: bool, transport: Value| {
+            json!([
+                {"name": "other", "enabled": true, "transport": {"type": "stdio", "command": "node", "args": []}},
+                {"name": "buadive", "enabled": enabled, "transport": transport},
+            ])
+            .to_string()
+        };
+        let ours = json!({"type": "stdio", "command": exe, "args": ["mcp"], "env": {"A": "b"}});
+        let missing = json!([{"name": "other", "enabled": true, "transport": {"command": exe, "args": ["mcp"]}}]);
+
+        let cases = [
+            ("no servers", "[]".to_string(), Some(false)),
+            ("missing", missing.to_string(), Some(false)),
+            ("matching", list(true, ours.clone()), Some(true)),
+            ("disabled", list(false, ours), None),
+            ("other path", list(true, json!({"command": "/old/buadive", "args": ["mcp"]})), None),
+            ("other args", list(true, json!({"command": exe, "args": ["mcp", "--http"]})), None),
+            ("http server", list(true, json!({"type": "streamable_http", "url": "http://127.0.0.1:8787"})), None),
+            ("empty answer", String::new(), None),
+            ("not JSON", "No MCP servers configured yet.".to_string(), None),
+            ("cut off", list(true, json!({}))[..40].to_string(), None),
+            ("not a list", json!({"error": "failed"}).to_string(), None),
+            ("server without a name", json!([{"enabled": true, "transport": {}}]).to_string(), None),
+        ];
+        for (case, answer, expected) in cases {
+            assert_eq!(codex_has_buadive(answer.as_bytes(), exe).ok(), expected, "{case}");
+        }
+    }
 
     #[test]
     fn upserts_buadive_mcp_preserving_existing_servers_and_stripping_utf8_bom() {

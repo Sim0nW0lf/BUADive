@@ -74,7 +74,7 @@ fn wallpaper() -> Pixmap {
 
 fn screen(dir: &Path, background: &Pixmap, tab: ActiveTab, name: &str) -> Result<Pixmap> {
     let file = dir.join(format!("rune-{name}.png"));
-    render_headless_snap(file.to_str().unwrap(), tab, name)?;
+    render_headless_snap(file.to_str().unwrap(), tab, name, None)?;
     let image = Pixmap::load_png(file)?;
     assert_eq!(
         (image.width(), image.height()),
@@ -106,6 +106,7 @@ fn caption(frame: u32, motion: &mut NotchMotion) -> Pixmap {
     };
     motion.advance((24..704).contains(&frame), true, 0., 1. / FPS as f32, false);
     let rows = NotchRows {
+        lang: UiLanguage::English,
         activity,
         running: activity != Idle,
         compact: true,

@@ -6,6 +6,8 @@
 use super::super::*;
 use super::ByokUi;
 
+pub(super) const AIAPI_NETWORK_URL: &str = "https://api.aiapi.network/v1";
+
 /// 1-click base URLs for the OpenAI-compatible BYOK provider. An empty URL means api.openai.com.
 pub(crate) const PRESETS: &[(&str, &str)] = &[
     ("OpenAI", ""),
@@ -13,10 +15,12 @@ pub(crate) const PRESETS: &[(&str, &str)] = &[
     ("Cerebras (Fast)", "https://api.cerebras.ai/v1"),
     ("Fireworks", "https://api.fireworks.ai/inference/v1"),
     ("OpenRouter", "https://openrouter.ai/api/v1"),
+    ("1Endpoint", "https://1endpoint.dev/api/v1"),
     ("DeepInfra", "https://api.deepinfra.com/v1/openai"),
     ("OpenCode Go", "https://opencode.ai/inference/go/openai/v1"),
     ("AI/ML API", "https://api.aimlapi.com/v1"),
     ("MartLLM", "https://api.martllm.com/v1"),
+    ("AI API (aiapi.network)", AIAPI_NETWORK_URL),
     ("Ollama (Local)", "http://127.0.0.1:11434/v1"),
     ("LM Studio (Local)", "http://127.0.0.1:1234/v1"),
 ];
@@ -37,8 +41,10 @@ fn url_edit_mut(s: &mut CompanionState) -> &mut TextEdit {
     &mut s.openai_url_edit
 }
 
-fn extras(s: &CompanionState, _: &Kit) -> El {
-    super::presets_row(&UI, s)
+fn extras(s: &CompanionState, k: &Kit) -> El {
+    col().w_full().gap(12.)
+        .child(super::presets_row(&UI, s))
+        .child(super::trace_engine::connect_row(s, k))
 }
 
 pub(super) const UI: ByokUi = ByokUi {

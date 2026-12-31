@@ -165,6 +165,7 @@ impl ProviderEngine {
         if is_acp_provider(kind) {
             let guard = self.warm_acp.lock().await;
             return match guard.get(&(kind.clone(), self.account)) {
+                Some(c) if c.is_isolated() != self.cli_isolated(kind) => false,
                 Some(c) => c.is_alive().await,
                 None => false,
             };
@@ -218,6 +219,10 @@ impl ProviderEngine {
         *entry
     }
 
+    fn cli_isolated(&self, kind: &ProviderKind) -> bool {
+        self.isolated && kind.supports_cli_isolation()
+    }
+
     pub fn readiness_key(
         &self,
         kind: &ProviderKind,
@@ -236,7 +241,7 @@ impl ProviderEngine {
         );
         let key = ReadinessKey {
             codex_fast: codex_fast && matches!(kind, ProviderKind::Codex),
-            isolated: self.isolated && kind.supports_cli_isolation(),
+            isolated: self.cli_isolated(kind),
             ..key
         };
         key
@@ -791,10 +796,13 @@ impl ProviderEngine {
     }
 
     async fn get_or_connect_acp(&self, kind: ProviderKind) -> Result<Arc<WarmAcpClient>> {
+        let isolated = self.cli_isolated(&kind);
         {
             let guard = self.warm_acp.lock().await;
             if let Some(existing) = guard.get(&(kind.clone(), self.account)) {
-                if existing.is_alive().await {
+                if existing.is_isolated() != isolated {
+                    existing.shutdown().await;
+                } else if existing.is_alive().await {
                     return Ok(Arc::clone(existing));
                 }
             }
@@ -804,7 +812,9 @@ impl ProviderEngine {
             kind.clone(),
             Self::cli_startup_label(&kind).unwrap_or("Starting CLI…"),
         );
-        let connected = Arc::new(WarmAcpClient::connect(kind.clone(), self.account).await?);
+        let connected = Arc::new(
+            WarmAcpClient::connect_with_isolation(kind.clone(), self.account, isolated).await?,
+        );
         self.warm_acp
             .lock()
             .await
@@ -922,12 +932,16 @@ mod tests {
 #[test]
 fn isolation_separates_readiness_across_account_scopes() {
     let engine = ProviderEngine::new();
-    let isolated = engine.clone().with_cli_isolation(true).for_account(None);
+    let isolated = engine.clone().with_cli_isolation(true);
     let key = |e: &ProviderEngine, kind| {
         e.readiness_key(&kind, &ByokConfig::default(), "demo", ReasoningEffort::Low, false)
     };
-    for kind in [ProviderKind::Codex, ProviderKind::Claude] {
+    for kind in [ProviderKind::Antigravity, ProviderKind::Codex, ProviderKind::Claude] {
         assert_ne!(key(&engine, kind.clone()), key(&isolated, kind));
     }
+    let named = Some(uuid::Uuid::new_v4());
+    let agy = |e: &ProviderEngine| key(e, ProviderKind::Antigravity);
+    assert_ne!(agy(&engine.for_account(named)), agy(&isolated.for_account(named)));
+    assert_ne!(agy(&isolated), agy(&isolated.for_account(named)));
     assert_eq!(key(&engine, ProviderKind::Pi), key(&isolated, ProviderKind::Pi));
 }

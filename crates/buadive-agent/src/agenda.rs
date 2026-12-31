@@ -4,7 +4,10 @@ use buadive_uia::WindowInfo;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Paused {
+    pub status: PausedTaskStatus,
     pub input: SteerEvent,
+    pub queued: bool,
+    pub record: Option<crate::task_record::TaskRecord>,
     pub prefix: String,
     pub actions: Vec<String>,
     pub last_result: String,
@@ -14,6 +17,61 @@ pub(crate) struct Paused {
     pub round: usize,
     /// Original timestamp when this goal was first created (never reset on re-pause, preventing zombie loops!).
     pub created_at: std::time::Instant,
+}
+
+/// Explicit follow-ups wait for successful completion. Never silently queue
+/// destructive instructions, corrections, or a revision of the active utterance.
+pub(crate) fn queued_goal(active: &SteerEvent, ev: &SteerEvent) -> Option<String> {
+    if !ev.is_final || !ev.text_changed || !ev.is_user_intent()
+        || (active.session == ev.session && active.utterance.is_some() && active.utterance == ev.utterance)
+    {
+        return None;
+    }
+    let raw = ev.text.trim();
+    let lower = raw.to_ascii_lowercase();
+    let prefix = ["after that ", "after that, ", "queue this ", "queue this: ", "when you're done, "]
+        .into_iter().find(|prefix| lower.starts_with(prefix))?;
+    let goal = raw[prefix.len()..].trim();
+    (!goal.is_empty() && !is_destructive_goal(goal)).then(|| goal.to_owned())
+}
+
+#[test]
+fn queues_only_independent_complete_follow_ups() {
+    let first = SteerEvent::voice_final("open docs", 2).in_session(2).in_utterance(1);
+    let next = SteerEvent::voice_final("After that, open Maps", 4).in_session(2).in_utterance(2);
+    assert_eq!(queued_goal(&first, &next).as_deref(), Some("open Maps"));
+    assert!(queued_goal(&next, &next).is_none());
+    assert!(queued_goal(&next, &first).is_none());
+    let mut partial = next;
+    partial.is_final = false;
+    assert!(queued_goal(&first, &partial).is_none());
+}
+
+/// A paused task's display data and shared claim for cancellation or resumption.
+#[derive(Clone, Debug)]
+pub struct PausedTaskStatus {
+    pub id: uuid::Uuid,
+    pub goal: String,
+    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PausedTaskStatus {
+    pub fn new(goal: impl Into<String>) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4(),
+            goal: goal.into(),
+            pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    // A stale cancel click and automatic resumption compete for the same task.
+    pub(crate) fn claim(&self) -> bool {
+        self.pending.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
 }
 
 /// True when `close_cmd` explicitly closes/quits an app or site that `old_goal` was working inside
@@ -91,22 +149,34 @@ pub(crate) fn is_ephemeral_paused_goal(goal: &str) -> bool {
     {
         return true;
     }
-    [
-        "bro ",
-        "bro,",
-        "no bro",
-        "literally there",
-        "i told you",
-        "don't click",
-        "not click",
-        "hello",
-        "hi",
-        "hey",
-        "oh, that's",
-        "that's a very",
-    ]
-    .iter()
-    .any(|p| low == p.trim() || low.starts_with(p) || low.contains(p))
+    if words.len() <= 3
+        && matches!(
+            low.as_str(),
+            "hello" | "hi" | "hey" | "hi there" | "hey there" | "hello there"
+        )
+    {
+        return true;
+    }
+    // Only treat short complaints/banter as ephemeral; never drop substantive multi-clause
+    // goals (e.g. "Take crops of five comments... which you opened") via substring matches!
+    if words.len() <= 10
+        && [
+            "bro ",
+            "bro,",
+            "no bro",
+            "literally there",
+            "i told you",
+            "don't click",
+            "not click",
+            "oh, that's",
+            "that's a very",
+        ]
+        .iter()
+        .any(|p| low == p.trim() || low.starts_with(p) || low.contains(p))
+    {
+        return true;
+    }
+    false
 }
 
 /// True when a replacement command explicitly pivots away from the prior workflow
@@ -159,8 +229,10 @@ pub(crate) fn strip_mid_sentence_reversal(raw_text: &str) -> Option<String> {
     let raw = clean(raw_text);
     let english = buadive_core::russian::interpret(&raw)
         .or_else(|| buadive_core::arabic::interpret(&raw))
+        .or_else(|| buadive_core::bengali::interpret(&raw))
         .or_else(|| buadive_core::romanian::interpret(&raw))
-        .or_else(|| buadive_core::french::interpret(&raw));
+        .or_else(|| buadive_core::french::interpret(&raw))
+        .or_else(|| buadive_core::chinese::interpret(&raw));
     let text = english.as_deref().unwrap_or(&raw);
     for marker in [
         " scratch that",
@@ -226,8 +298,10 @@ fn clean(s: &str) -> String {
 pub(crate) fn unfinished_request(s: &str) -> bool {
     if buadive_core::russian::is_unfinished(s)
         || buadive_core::arabic::is_unfinished(s)
+        || buadive_core::bengali::is_unfinished(s)
         || buadive_core::romanian::is_unfinished(s)
         || buadive_core::french::is_unfinished(s)
+        || buadive_core::chinese::is_unfinished(s)
     {
         return true;
     }
@@ -269,7 +343,10 @@ pub(crate) enum SpeechRouteKind {
 /// an active task (e.g. drawing a house) or get appended to its goal. Dictation commands like
 /// `"Draft a reply saying thank you"` return `false` because they carry an action verb & payload.
 pub(crate) fn is_standalone_acknowledgment(raw_text: &str) -> bool {
-    if buadive_core::french::is_thanks(raw_text) {
+    if buadive_core::french::is_thanks(raw_text)
+        || buadive_core::chinese::is_thanks(raw_text)
+        || buadive_core::bengali::is_thanks(raw_text)
+    {
         return true;
     }
     let raw = clean(raw_text);
@@ -427,6 +504,8 @@ pub(crate) fn is_destructive_goal(goal: &str) -> bool {
     .iter()
     .any(|kw| low == *kw || low.starts_with(kw) || low.contains(&format!(" {kw}")))
         || buadive_core::french::is_destructive(goal)
+        || buadive_core::chinese::is_destructive(goal)
+        || buadive_core::bengali::is_destructive(goal)
 }
 
 fn norm_words(s: &str) -> Vec<String> {
@@ -519,7 +598,8 @@ pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
         && ev.utterance == planned_for.utterance;
     if same_utterance {
         let prev = norm_words(&planned_for.text);
-        let next = norm_words(&ev.text);
+        let clause = revised_clause(&ev.text);
+        let next = norm_words(clause.as_deref().unwrap_or(&ev.text));
         if prev.is_empty() || next.is_empty() || prev == next {
             return false;
         }
@@ -531,6 +611,7 @@ pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
         }
         return suffix_changes_target_or_negates(&prev, &next[prev.len()..]);
     }
+    if hold_enter(&ev.text) { return true; }
     if !ev.is_final {
         return false;
     }
@@ -550,6 +631,7 @@ pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
     ]
     .iter()
     .any(|start| text.starts_with(start))
+        || is_draft_qualifier(text)
         || text.contains("not click")
         || text.contains("don't click")
         || text.contains("do not click")
@@ -582,7 +664,7 @@ fn extract_abandonment_pivot(raw_text: &str, normalized: &str) -> Option<Option<
         if !matched {
             continue;
         }
-        let pos = normalized.find(marker).unwrap_or(0);
+        let Some(pos) = normalized.find(marker) else { return Some(None) };
         let tail = normalized[pos + marker.len()..]
             .trim_start_matches([' ', ',', '.', '?', '!'])
             .trim();
@@ -605,12 +687,36 @@ fn extract_abandonment_pivot(raw_text: &str, normalized: &str) -> Option<Option<
     None
 }
 
+pub(crate) fn revised_clause(raw: &str) -> Option<String> {
+    strip_mid_sentence_reversal(raw)
+        .or_else(|| extract_abandonment_pivot(raw, &clean(raw)).flatten())
+}
+
+pub(crate) fn hold_enter(text: &str) -> bool {
+    let lower = clean(text);
+    ["don't press enter", "dont press enter", "do not press enter", "don't hit enter",
+        "do not hit enter", "without pressing enter", "draft only", "don't submit", "do not submit"]
+        .iter().any(|phrase| lower.contains(phrase))
+}
+
+pub(crate) fn is_draft_qualifier(text: &str) -> bool {
+    let text = clean(text);
+    ["in the prompt", "into the prompt", "in the message box", "in the text box",
+        "in the editor", "in that same field", "don't press enter", "do not press enter",
+        "don't hit enter", "do not hit enter", "don't send", "do not send", "draft only"]
+        .iter().any(|lead| text.strip_prefix(lead)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', ',', '.'])))
+}
+
 /// True when `incoming` is a dependent continuation clause, pronoun follow-up, VAD split
 /// fragment, or feedback/coaching line for `active` that MUST stay attached to the active
 /// workflow instead of pausing the prerequisite task and jumping ahead!
 fn is_dependent_continuation(active_text: &str, raw_incoming: &str, normalized_incoming: &str) -> bool {
     let words: Vec<&str> = normalized_incoming.split_whitespace().collect();
     if words.is_empty() {
+        return true;
+    }
+    if is_draft_qualifier(normalized_incoming) {
         return true;
     }
     // 1. Single-word VAD split spillover (e.g. "game." after "Just search Tetris and play")
@@ -823,6 +929,13 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
             }
         }
     }
+    let same_live_utterance = !active.is_final
+        && active.session.is_some()
+        && active.session == ev.session
+        && active.utterance.is_some()
+        && active.utterance == ev.utterance;
+    let active_clean = clean(&active.text);
+
     for phrase in [
         "scratch everything",
         "scratch all",
@@ -885,6 +998,16 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
             if is_filler_tail {
                 return Some(Change::Discard);
             }
+            // If this SAME live utterance already replaced the prior task on an earlier partial,
+            // extend it smoothly in place instead of firing consecutive Replace resets!
+            if same_live_utterance
+                && !active_clean.is_empty()
+                && (rest_clean == active_clean
+                    || rest_clean.starts_with(&active_clean)
+                    || text.starts_with(&active_clean))
+            {
+                return None;
+            }
             let mut next = ev.clone();
             // Keep the user's original casing for paths and text to type.
             if let Some(index) = ev.text.to_ascii_lowercase().rfind(rest_clean) {
@@ -902,6 +1025,16 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         return match pivot {
             None => Some(Change::Discard),
             Some(tail) => {
+                // A revised ASR tail after the same pivot edits the ongoing request.
+                let previous = norm_words(&active.text);
+                let revised = norm_words(&tail);
+                if same_live_utterance
+                    && !previous.is_empty()
+                    && (revised.starts_with(&previous)
+                        || (previous.len() >= 2 && revised.starts_with(&previous[..2])))
+                {
+                    return None;
+                }
                 let mut next = ev.clone();
                 next.text = tail;
                 next.word_count = next.text.split_whitespace().count();
@@ -918,16 +1051,10 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         if tail.is_empty() {
             return Some(Change::Discard);
         }
-        let same_live_utterance = !active.is_final
-            && active.session.is_some()
-            && active.session == ev.session
-            && active.utterance.is_some()
-            && active.utterance == ev.utterance;
         if same_live_utterance {
-            let active_norm = clean(&active.text);
             let tail_norm = clean(&tail);
-            if !active_norm.is_empty()
-                && (tail_norm == active_norm || tail_norm.starts_with(&active_norm))
+            if !active_clean.is_empty()
+                && (tail_norm == active_clean || tail_norm.starts_with(&active_clean))
             {
                 return None;
             }
@@ -1046,6 +1173,11 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         "actually make ",
         "actually change ",
         "actually use ",
+        "each ",
+        "every ",
+        "it should ",
+        "they should ",
+        "make sure ",
     ]
     .iter()
     .any(|s| text.starts_with(s))
@@ -1231,6 +1363,78 @@ mod tests {
         assert_eq!(ev.text, "ouvre Paint");
         assert!(route(&voice(1, "Dessine une"), &voice(2, "maison au bord du lac")).is_none());
         assert!(is_destructive_goal("Supprime le dossier Vacances") && !is_destructive_goal("Ouvre le dossier Vacances"));
+    }
+
+    #[test]
+    fn chinese_follow_ups_reach_the_right_task() {
+        let first = voice(1, "画一个房子");
+        for text in ["并且加一个烟囱", "改成红色", "是的", "继续"] {
+            assert!(route(&first, &voice(2, text)).is_none(), "{text}");
+        }
+        for text in ["打开计算器", "不要关闭窗口"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Interrupt(_))), "{text}");
+        }
+        for text in ["停止", "停下来！", "全部停止", "取消"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Stop)), "{text}");
+        }
+        for text in ["算了", "算了吧", "没关系"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Discard)), "{text}");
+        }
+        assert!(matches!(route(&first, &voice(2, "取消上一个任务")), Some(Change::DropPrevious)));
+        for text in ["谢谢！", "非常感谢。", "完美"] {
+            assert!(is_standalone_acknowledgment(text) && route(&first, &voice(2, text)).is_none(), "{text}");
+        }
+        for text in ["取消这个订单", "不要停止", "停止播放音乐"] {
+            assert!(
+                !matches!(
+                    route(&first, &voice(2, text)),
+                    Some(Change::Stop | Change::Discard | Change::DropPrevious | Change::DropOriginal)
+                ),
+                "{text}"
+            );
+        }
+        let Some(Change::Replace(ev)) = route(&first, &voice(2, "算了，打开画图")) else {
+            panic!()
+        };
+        assert_eq!(ev.text, "打开画图");
+        assert!(route(&voice(1, "画一个"), &voice(2, "湖边的小木屋")).is_none());
+        assert!(is_destructive_goal("删除下载文件夹") && !is_destructive_goal("打开下载文件夹"));
+    }
+
+    #[test]
+    fn bengali_follow_ups_reach_the_right_task() {
+        let first = voice(1, "একটা ঘর আঁকো");
+        for text in ["এবং একটা চিমনি যোগ করো", "ওটাকে লাল করো", "হ্যাঁ", "চালিয়ে যাও"] {
+            assert!(route(&first, &voice(2, text)).is_none(), "{text}");
+        }
+        for text in ["খোলো ক্যালকুলেটর"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Interrupt(_))), "{text}");
+        }
+        for text in ["থামো", "থামো!", "সব থামাও", "বাতিল করো"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Stop)), "{text}");
+        }
+        for text in ["ওটা বাদ দাও", "কিছু না", "ওটা ভুলে যাও"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Discard)), "{text}");
+        }
+        assert!(matches!(route(&first, &voice(2, "আগের কাজ বাতিল করো")), Some(Change::DropPrevious)));
+        for text in ["ধন্যবাদ!", "অনেক ধন্যবাদ।", "চমৎকার"] {
+            assert!(is_standalone_acknowledgment(text) && route(&first, &voice(2, text)).is_none(), "{text}");
+        }
+        for text in ["ট্যাব বন্ধ করো", "থামো না", "সংগীত থামাও"] {
+            assert!(
+                !matches!(
+                    route(&first, &voice(2, text)),
+                    Some(Change::Stop | Change::Discard | Change::DropPrevious | Change::DropOriginal)
+                ),
+                "{text}"
+            );
+        }
+        let Some(Change::Replace(ev)) = route(&first, &voice(2, "ওটা বাদ দাও, খোলো পেইন্ট")) else {
+            panic!()
+        };
+        assert_eq!(ev.text, "খোলো পেইন্ট");
+        assert!(unfinished_request("খোলো"));
+        assert!(is_destructive_goal("সব মুছে ফেলো") && !is_destructive_goal("খোলো ডাউনলোড ফোল্ডার"));
     }
 
     #[test]
@@ -1440,4 +1644,46 @@ fn hesitation_breath_pause_keeps_continuation_attached_to_active_goal() {
         .in_utterance(2);
     assert!(unfinished_request(&active.text));
     assert!(route(&active, &cont).is_none());
+}
+
+#[test]
+fn ephemeral_filter_never_drops_which_this_goals_and_never_mind_replaces_once() {
+    use buadive_core::SteerEvent;
+    // Regression for S235/S123: "hi"/"hey" must never match inside "which", "this", or "they"!
+    let long_crop_goal = "Take screenshot crops of five comments and paste them in my untitled docs which you opened.";
+    assert!(!is_ephemeral_paused_goal(long_crop_goal));
+    assert!(!is_ephemeral_paused_goal("Click this button and highlight that thing"));
+    assert!(is_ephemeral_paused_goal("hi"));
+    assert!(is_ephemeral_paused_goal("Hey there"));
+
+    // Refinement constraint ("Each comment should be an individual crop.") keeps the active goal!
+    let active_crop = SteerEvent::voice_final(long_crop_goal, 16)
+        .in_session(10)
+        .in_utterance(1);
+    let refine = SteerEvent::voice_final("Each comment should be an individual crop.", 7)
+        .in_session(10)
+        .in_utterance(2);
+    assert!(route(&active_crop, &refine).is_none());
+
+    // Regression for S165-S178: live partials of ONE "Never mind..." utterance replace only once.
+    let prior = SteerEvent::voice_final("Move my T3 window", 4)
+        .in_session(11)
+        .in_utterance(1);
+    let p1 = SteerEvent::voice_partial("Never mind, open my", "Never mind, open my", 4)
+        .in_session(11)
+        .in_utterance(2);
+    let Some(Change::Replace(active_after_p1)) = route(&prior, &p1) else {
+        panic!("first 'Never mind, open my' partial should replace once");
+    };
+    let p2 = SteerEvent::voice_partial(
+        "Never mind, open my Creator Studio back again",
+        "Creator Studio back again",
+        8,
+    )
+    .in_session(11)
+    .in_utterance(2);
+    assert!(
+        route(&active_after_p1, &p2).is_none(),
+        "subsequent partial of same 'Never mind' utterance must refine in place, not replace again"
+    );
 }

@@ -29,6 +29,7 @@ pub(super) struct Window;
 enum Input {
     Wake,
     Toggle,
+    MicShortcut(bool),
     Lens,
     ToggleMode,
     Hover(f64, f64),
@@ -153,7 +154,7 @@ fn pointer_screen(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
     Some(screen)
 }
 
-fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<AtomicBool>) {
+fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<AtomicBool>, lang: UiLanguage) {
     if let Some(screen) = pointer_screen(mtm) {
         BACKING_SCALE.store((screen.backingScaleFactor() as f32).to_bits(), Ordering::Relaxed);
     }
@@ -178,10 +179,10 @@ fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<Atom
 
     let logo = include_bytes!(concat!(env!("OUT_DIR"), "/logo.rgba")).to_vec();
     let spec = TraySpec::new("buadive", "BUA Dive", TrayIcon::rgba(256, 256, logo))
-        .tooltip("BUA Dive · Click to toggle the mic · Right-click to open or quit")
+        .tooltip(tr(lang, "BUA Dive · Click to toggle the mic · Right-click to open or quit"))
         .menu(vec![
-            TrayItem::action(TrayCommand::Open.id().to_string(), "Open BUA Dive"),
-            TrayItem::action(TrayCommand::Quit.id().to_string(), "Quit BUA Dive"),
+            TrayItem::action(TrayCommand::Open.id().to_string(), tr(lang, "Open BUA Dive")),
+            TrayItem::action(TrayCommand::Quit.id().to_string(), tr(lang, "Quit BUA Dive")),
         ]);
     let tray = Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => send(Input::Toggle),
@@ -203,7 +204,8 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
     let (tx, rx) = channel();
     INPUT.set(tx).map_err(|_| anyhow!("The notch is already running"))?;
     let (open_companion, quit) = (Arc::clone(&shared.open_companion), Arc::clone(&shared.quit));
-    on_main(move |mtm| create(mtm, open_companion, quit));
+    let lang = shared.config.read().ui_language;
+    on_main(move |mtm| create(mtm, open_companion, quit, lang));
     wake();
 
     let mut next_frame = Instant::now();
@@ -261,6 +263,28 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
 fn handle(input: Input) {
     match input {
         Input::Toggle => toggle_mic(Window),
+        Input::MicShortcut(pressed) => {
+            // Remember who opened the mic. Releasing a key must not mute an
+            // already active conversation or a mic started from the tray.
+            static HELD: AtomicBool = AtomicBool::new(false);
+            let mut guard = state_slot().lock();
+            let Some(st) = guard.as_mut() else { return };
+            if pressed {
+                if !st.shared.config.read().hotkeys.hold_to_talk {
+                    drop(guard);
+                    toggle_mic(Window);
+                    return;
+                }
+                if !st.shared.voice.is_listening() {
+                    HELD.store(true, Ordering::Relaxed);
+                    st.shared.voice.start_listening();
+                    st.shared.hub.send(buadive_core::SteerEvent::prepare_session(""));
+                }
+            } else if HELD.swap(false, Ordering::Relaxed) && st.shared.voice.is_listening() {
+                st.shared.voice.finish_listening();
+            }
+            start_animation(Window, st);
+        }
         Input::Lens => trigger_dive_lens_point(Window),
         Input::ToggleMode => toggle_notch_mode(Window),
         Input::Wake => {
@@ -418,8 +442,13 @@ pub fn rebind(previous: &str, requested: &str) -> Result<()> {
         return Ok(());
     }
     let new = handle
-        .register_shortcut(chord, |_, _| send(Input::Toggle))
-        .map_err(|_| anyhow!("Shortcut unavailable. Try a different combination."))?;
+        .register_hold_shortcut(chord.clone(), |_, event, _| {
+            send(Input::MicShortcut(event.phase == rune::ShortcutPhase::Pressed))
+        })
+        .map_err(|error| match handle.shortcut_owner(&chord) {
+            Some(owner) => anyhow!("Shortcut already used by {owner}. Try a different combination."),
+            None => anyhow!("Could not register {requested}: {error}"),
+        })?;
     if let Some(old) = id.replace(new) {
         let _ = handle.unregister_shortcut(old);
     }
