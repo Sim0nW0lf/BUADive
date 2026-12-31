@@ -1,6 +1,7 @@
 pub mod annotate;
 pub mod bubbles;
 pub mod apps;
+pub mod chrome;
 #[cfg(unix)]
 mod caption;
 pub mod clipboard;

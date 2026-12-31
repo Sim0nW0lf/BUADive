@@ -15,6 +15,12 @@ pub struct LocalLaunch {
     pub has_trailing_clause: bool,
 }
 
+impl LocalLaunch {
+    fn opens_page(&self) -> bool {
+        self.tool == "open_url" || (self.tool == "switch_tab" && self.args.get("fallback_url").is_some())
+    }
+}
+
 fn command(goal: &str) -> String {
     if let Some(english) = buadive_core::russian::command(goal)
         .or_else(|| buadive_core::arabic::command(goal))
@@ -857,6 +863,12 @@ fn direct_folder_or_web_search(goal: &str, is_final: bool) -> Option<LocalLaunch
 /// "open google docs and", "open calculator and", or "open blender, delete the cube"
 /// so the browser or desktop app opens in <25ms WHILE the user keeps speaking!
 pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>) -> Option<LocalLaunch> {
+    // Only the planner knows which Chrome profile a page belongs to.
+    find_launch(input, apps)
+        .filter(|launch| !launch.opens_page() || apps.is_none() || buadive_cursor::chrome::choices().is_empty())
+}
+
+fn find_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>) -> Option<LocalLaunch> {
     #[cfg(target_os = "linux")]
     if !input.is_final && input.source == buadive_core::SteerSource::VoicePartial
         && input.signal == buadive_core::SteerSignal::DirectLocal

@@ -13,6 +13,7 @@ use buadive_cursor::{
     AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
     EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
 };
+use buadive_cursor::chrome::{self, ChromeProfile};
 use buadive_cursor::input::{mouse_drag_drop_tracked, mouse_multi_drag_drop_tracked, draw_paced};
 use buadive_providers::ChatImage;
 use buadive_uia::{BrowserTab, UiNode, UiSnapshot, UiaChangeSignal, UiaEngine, WindowInfo};
@@ -442,18 +443,23 @@ impl ToolExecutor {
         match tool {
             "open_url" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
-                if url.is_empty() {
-                    return Err(anyhow!("open_url requires non-empty 'url'"));
+                if url.is_empty() || is_cut_off(url) {
+                    return Err(anyhow!("Nothing opened. open_url needs the complete 'url' or the 'id' of a link on the current screen"));
                 }
                 let incognito = args
                     .get("incognito")
                     .or_else(|| args.get("private"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let profile = if incognito || !is_web_address(url) {
+                    None
+                } else {
+                    chrome::pick(args["profile"].as_str())?
+                };
                 let prev_title = last_snap.map(|s| s.window.title.clone()).unwrap_or_default();
                 let reused_tab = if !incognito {
                     if let Some(site_key) = reusable_tab_query_for_url(url, args) {
-                        self.try_activate_existing_tab(&site_key, Some(url), cancel_hub.as_ref()).await
+                        self.try_activate_existing_tab(&site_key, Some(url), profile.as_ref(), cancel_hub.as_ref()).await
                     } else {
                         None
                     }
@@ -479,11 +485,11 @@ impl ToolExecutor {
                     output = if incognito {
                         AppCatalog::open_url_incognito(url)?
                     } else {
-                        AppCatalog::open_url(url)?
+                        open_page(url, profile.as_ref())?
                     };
                     if observe_after {
                         // Wait briefly until the browser opens/switches to the new window or tab
-                        let wait_ms = if incognito { 2200 } else { 1200 };
+                        let wait_ms = if incognito || profile.is_some() { 2200 } else { 1200 };
                         let deadline = Instant::now() + Duration::from_millis(wait_ms);
                         while Instant::now() < deadline {
                             if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
@@ -492,11 +498,19 @@ impl ToolExecutor {
                             tokio::time::sleep(Duration::from_millis(160)).await;
                             if let Ok(wins) = self.uia.list_windows().await {
                                 if let Some(fg) = wins.iter().find(|w| w.is_foreground) {
-                                    if !prev_title.is_empty() && fg.title != prev_title {
+                                    if !prev_title.is_empty() && fg.title != prev_title
+                                        && match &profile {
+                                            Some(p) => self.shows_profile(fg, p).await,
+                                            None => true,
+                                        }
+                                    {
                                         break;
                                     }
                                 }
                             }
+                        }
+                        if let Some(profile) = &profile {
+                            output.push_str(self.bring_profile_forward(profile).await);
                         }
                     }
                     need_dom_refresh = true;
@@ -527,6 +541,10 @@ impl ToolExecutor {
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                let profile = match args["profile"].as_str() {
+                    Some(name) => chrome::pick(Some(name))?,
+                    None => None,
+                };
                 let fallback_app = args
                     .get("fallback_app")
                     .or_else(|| args.get("app"))
@@ -559,7 +577,7 @@ impl ToolExecutor {
                     need_dom_refresh = true;
                 } else if labeled.is_none() && !is_generic_browser
                     && let Some((win, tab)) = self
-                        .try_activate_existing_tab(raw_target, fallback_url, cancel_hub.as_ref())
+                        .try_activate_existing_tab(raw_target, fallback_url, profile.as_ref(), cancel_hub.as_ref())
                         .await
                 {
                     summary = format!("Switched to {}", short_label(&tab.title, 22));
@@ -580,7 +598,9 @@ impl ToolExecutor {
                         best_browser_window(wins.clone())
                     } else {
                         wins.iter()
-                            .find(|w| !buadive_uia::is_self_window(w) && window_matches_query(w, &target_low))
+                            .find(|w| !buadive_uia::is_self_window(w) && window_matches_query(w, &target_low)
+                                // The windows of this profile were already searched.
+                                && (profile.is_none() || !buadive_uia::is_browser_process(&w.process_name)))
                             .cloned()
                     };
                     check_cancel()?;
@@ -603,11 +623,8 @@ impl ToolExecutor {
                         // the browser to take foreground so subsequent Ctrl+V/hotkeys never hit the old app!
                         let prev_title = last_snap.map(|s| s.window.title.clone()).unwrap_or_default();
                         summary = format!("Opening {}", short_label(raw_target, 22));
-                        output = format!(
-                            "No open '{}' tab found; {}",
-                            raw_target,
-                            AppCatalog::open_url(url)?
-                        );
+                        let chosen = if is_web_address(url) { chrome::pick(args["profile"].as_str())? } else { None };
+                        output = format!("No open '{}' tab found; {}", raw_target, open_page(url, chosen.as_ref())?);
                         if observe_after {
                             let deadline = Instant::now() + Duration::from_millis(1600);
                             while Instant::now() < deadline {
@@ -2066,7 +2083,7 @@ impl ToolExecutor {
                         }
                     }
                     if !switched && !is_self_target_query(&q_low) {
-                        let _ = self.try_activate_existing_tab(win_q, None, cancel_hub.as_ref()).await;
+                        let _ = self.try_activate_existing_tab(win_q, None, None, cancel_hub.as_ref()).await;
                     }
                     check_cancel()?;
                     tokio::time::sleep(Duration::from_millis(160)).await;
@@ -3081,6 +3098,25 @@ impl ToolExecutor {
         focus_window_by_hwnd(hwnd)
     }
 
+    async fn shows_profile(&self, window: &WindowInfo, profile: &ChromeProfile) -> bool {
+        buadive_uia::is_browser_process(&window.process_name)
+            && self.uia.top_names(window.hwnd).await
+                .is_ok_and(|names| names.iter().any(|name| profile.is_named_in(name)))
+    }
+
+    /// Chrome may open the page behind another window. Returns what to add to the result.
+    async fn bring_profile_forward(&self, profile: &ChromeProfile) -> &'static str {
+        for window in self.uia.list_windows().await.unwrap_or_default() {
+            if self.shows_profile(&window, profile).await {
+                if !window.is_foreground {
+                    let _ = manage_window_hwnd(window.hwnd, WindowAction::Focus);
+                }
+                return ". Its window is in front.";
+            }
+        }
+        ". Its window was not found yet, so check the screen."
+    }
+
     /// Searches all open desktop browser windows (Dia/Arc/Chrome/Edge/Brave/Firefox) for an
     /// already-open tab matching `query`, known site aliases, or remembered `MemoryStore` tab titles.
     /// Direct tab-title & active-window-title matches ALWAYS take priority over memory-recalled aliases.
@@ -3090,6 +3126,7 @@ impl ToolExecutor {
         &self,
         query: &str,
         url_hint: Option<&str>,
+        profile: Option<&ChromeProfile>,
         hub: Option<&SteeringHub>,
     ) -> Option<(WindowInfo, BrowserTab)> {
         let cancelled = || hub.is_some_and(|h| h.is_cancelled());
@@ -3101,6 +3138,15 @@ impl ToolExecutor {
         }
         let mut wins = self.uia.list_windows().await.ok()?;
         wins.retain(|w| buadive_uia::is_browser_process(&w.process_name));
+        if let Some(profile) = profile {
+            let mut own = Vec::new();
+            for win in wins {
+                if self.shows_profile(&win, profile).await {
+                    own.push(win);
+                }
+            }
+            wins = own;
+        }
         // Check foreground browser window first
         wins.sort_by_key(|w| !w.is_foreground);
 
@@ -3426,6 +3472,22 @@ fn is_self_target_query(q: &str) -> bool {
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
     matches!(compact.as_str(), "buadive" | "buadiveexe" | "buadivecomputer")
+}
+
+/// Long addresses end this way in the prompt, and the model sometimes copies them.
+pub(crate) fn is_cut_off(url: &str) -> bool {
+    url.ends_with('…') || url.ends_with("...")
+}
+
+fn is_web_address(url: &str) -> bool {
+    !url.contains(':') || url.to_ascii_lowercase().starts_with("http")
+}
+
+fn open_page(url: &str, profile: Option<&ChromeProfile>) -> Result<String> {
+    match profile {
+        Some(profile) => AppCatalog::open_url_in_profile(url, profile),
+        None => AppCatalog::open_url(url),
+    }
 }
 
 /// Returns a site-matching query when `open_url` targets a root app/site homepage that should

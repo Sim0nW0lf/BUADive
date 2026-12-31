@@ -43,12 +43,11 @@ struct ActiveTurn {
 }
 
 // Interrupting a turn can leave late events on the same warm thread.
-#[cfg(target_os = "linux")]
 fn matches_turn(expected: Option<&str>, received: Option<&str>) -> bool {
     matches!((expected, received), (Some(a), Some(b)) if !a.is_empty() && a == b)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[test]
 fn warm_thread_drops_unbound_and_previous_turn_events() {
     assert!(matches_turn(Some("new"), Some("new")));
@@ -69,6 +68,9 @@ pub struct WarmCodexClient {
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
+    /// An interrupted turn whose end Codex has not reported yet. A new turn has to wait for it,
+    /// otherwise Codex adds the new request to the old answer.
+    interrupted_turn: Arc<Mutex<Option<String>>>,
     turn_done_notify: Arc<Notify>,
     next_id: AtomicU64,
     child: Arc<Mutex<Option<Child>>>,
@@ -170,10 +172,12 @@ impl WarmCodexClient {
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let active_turn: Arc<Mutex<Option<ActiveTurn>>> = Arc::new(Mutex::new(None));
+        let interrupted_turn: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let turn_done_notify = Arc::new(Notify::new());
 
         let pending_bg = Arc::clone(&pending);
         let active_bg = Arc::clone(&active_turn);
+        let interrupted_bg = Arc::clone(&interrupted_turn);
         let notify_bg = Arc::clone(&turn_done_notify);
         let stdin_bg = Arc::clone(&stdin);
 
@@ -251,7 +255,6 @@ impl WarmCodexClient {
                             let guard = active_bg.lock().await;
                             if let Some(active) = guard.as_ref() {
                                 if active.thread_id == tid {
-                                    #[cfg(target_os = "linux")]
                                     if !matches_turn(active.turn_id.as_deref(), params.get("turnId").and_then(Value::as_str)) {
                                         continue;
                                     }
@@ -270,7 +273,6 @@ impl WarmCodexClient {
                             let guard = active_bg.lock().await;
                             if let Some(active) = guard.as_ref() {
                                 if active.thread_id == tid {
-                                    #[cfg(target_os = "linux")]
                                     if !matches_turn(active.turn_id.as_deref(), params.get("turnId").and_then(Value::as_str)) {
                                         continue;
                                     }
@@ -306,7 +308,6 @@ impl WarmCodexClient {
                                     let mut guard = active_bg.lock().await;
                                     if let Some(active) = guard.as_mut() {
                                         if active.thread_id == tid {
-                                            #[cfg(target_os = "linux")]
                                             if !matches_turn(active.turn_id.as_deref(), params.get("turnId").and_then(Value::as_str)) {
                                                 continue;
                                             }
@@ -341,14 +342,7 @@ impl WarmCodexClient {
                         let finished = {
                             let mut guard = active_bg.lock().await;
                             let matches_active = guard.as_ref().is_some_and(|a| {
-                                #[cfg(target_os = "linux")]
-                                let same_turn = matches_turn(a.turn_id.as_deref(), completed_turn_id);
-                                #[cfg(not(target_os = "linux"))]
-                                let same_turn = match (a.turn_id.as_deref(), completed_turn_id) {
-                                    (Some(exp), Some(got)) => exp == got,
-                                    _ => true,
-                                };
-                                a.thread_id == tid && same_turn
+                                a.thread_id == tid && matches_turn(a.turn_id.as_deref(), completed_turn_id)
                             });
                             if matches_active {
                                 guard.take()
@@ -365,6 +359,12 @@ impl WarmCodexClient {
                                 });
                             }
                             notify_bg.notify_waiters();
+                        } else {
+                            let mut interrupted = interrupted_bg.lock().await;
+                            if matches_turn(interrupted.as_deref(), completed_turn_id) {
+                                *interrupted = None;
+                                notify_bg.notify_waiters();
+                            }
                         }
                     }
                     _ => {}
@@ -397,6 +397,7 @@ impl WarmCodexClient {
             stdin,
             pending,
             active_turn,
+            interrupted_turn,
             turn_done_notify,
             next_id: AtomicU64::new(1),
             child: Arc::new(Mutex::new(Some(child))),
@@ -542,13 +543,22 @@ impl WarmCodexClient {
         Ok(tid)
     }
 
+    /// Ends the running answer and keeps the conversation, so the next request still knows what the
+    /// user was talking about. Never waits for Codex. Late events of the old turn are ignored.
     pub async fn cancel_active_turn(&self) {
-        // Detach immediately (<1ms) so mid-way Stop or voice redirect NEVER blocks waiting
-        // 450-900ms for the old turn to drain. Any late deltas/completions for the detached
-        // thread are safely ignored by the stdout reader, and the very next turn pops our
-        // pre-warmed `standby_thread` with 0ms setup overhead!
-        let detached = self.active_turn.lock().await.take();
-        *self.active_thread_id.lock().await = None;
+        let detached = {
+            // Hold the turn until its ID is noted, or its end could be reported in between.
+            let mut active = self.active_turn.lock().await;
+            let detached = active.take();
+            if let Some(turn) = &detached {
+                *self.interrupted_turn.lock().await = turn.turn_id.clone();
+                if turn.turn_id.is_none() {
+                    // Codex has not named the turn yet, so it cannot be interrupted.
+                    *self.active_thread_id.lock().await = None;
+                }
+            }
+            detached
+        };
         self.turn_done_notify.notify_waiters();
 
         if let Some(active) = detached {
@@ -572,21 +582,36 @@ impl WarmCodexClient {
         }
     }
 
+    /// Whether the next request continues a conversation with this model.
+    pub async fn in_conversation(&self, model: &str) -> bool {
+        self.active_thread_id.lock().await.is_some()
+            && *self.active_model.lock().await == normalize_codex_model(model)
+            && self.is_alive().await
+    }
+
+    pub async fn end_conversation(&self) {
+        *self.active_thread_id.lock().await = None;
+    }
+
+    async fn is_idle(&self) -> bool {
+        self.active_turn.lock().await.is_none() && self.interrupted_turn.lock().await.is_none()
+    }
+
     async fn wait_for_inflight_drain(&self, max_wait: Duration) -> bool {
         let deadline = Instant::now() + max_wait;
         loop {
-            if self.active_turn.lock().await.is_none() {
+            if self.is_idle().await {
                 return true;
             }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
             let notified = self.turn_done_notify.notified();
-            if self.active_turn.lock().await.is_none() {
+            if self.is_idle().await {
                 return true;
             }
             if tokio::time::timeout(rem, notified).await.is_err() {
-                return self.active_turn.lock().await.is_none();
+                return self.is_idle().await;
             }
         }
     }
@@ -600,7 +625,7 @@ impl WarmCodexClient {
         let clean_model = normalize_codex_model(&req.model);
 
         let mut force_new_thread = req.new_session;
-        if !force_new_thread && self.active_turn.lock().await.is_some() {
+        if !force_new_thread && !self.is_idle().await {
             let drained = self.wait_for_inflight_drain(Duration::from_millis(750)).await;
             if !drained {
                 tracing::info!("Previous Codex turn still draining after 750ms; rotating to fresh thread");
@@ -639,6 +664,7 @@ impl WarmCodexClient {
                     self.create_thread(&clean_model, &req.system_prompt).await?
                 };
                 *self.active_thread_id.lock().await = Some(tid.clone());
+                *self.interrupted_turn.lock().await = None;
                 *self.active_model.lock().await = clean_model.clone();
                 *self.active_effort.lock().await = req.effort;
                 *self.active_system_prompt.lock().await = req.system_prompt.clone();
@@ -1011,6 +1037,75 @@ for line in sys.stdin:
             assert_eq!(params["model"], "chosen");
             assert_eq!(params["effort"], "high");
         }
+        client.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_conversation_goes_on() -> Result<()> {
+        let server = r#"
+import json, sys, threading
+threads, ended = 0, False
+def say(o): print(json.dumps(o), flush=True)
+def note(method, turn, **more): say({'method': method, 'params': {'threadId': 't1', 'turnId': turn, **more}})
+def end():
+    global ended
+    ended = True
+    say({'method': 'turn/completed', 'params': {'threadId': 't1', 'turn': {'id': 'first', 'status': 'interrupted'}}})
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg['method']
+    if method == 'thread/start':
+        threads += 1
+        say({'id': msg['id'], 'result': {'thread': {'id': 't%d' % threads}}})
+    elif method == 'turn/interrupt':
+        assert msg['params'] == {'threadId': 't1', 'turnId': 'first'}
+        say({'id': msg['id'], 'result': {}})
+        threading.Timer(0.2, end).start()
+    elif method == 'turn/start':
+        turn = 'second' if ended else 'first'
+        say({'id': msg['id'], 'result': {'turn': {'id': turn}}})
+        say({'method': 'turn/started', 'params': {'threadId': 't1', 'turn': {'id': turn}}})
+        note('item/agentMessage/delta', 'first', delta='old')
+        if ended:
+            note('item/agentMessage/delta', 'second', delta=msg['params']['threadId'])
+            say({'method': 'turn/completed', 'params': {'threadId': 't1', 'turn': {'id': 'second', 'status': 'completed'}}})
+    else:
+        say({'id': msg['id'], 'result': {}})
+"#;
+        let child = tokio::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+            .args(["-I", "-c", server])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let client = Arc::new(WarmCodexClient::connect_child(child, std::env::temp_dir()).await?);
+        let request = |new_session| TurnRequest {
+            system_prompt: String::new(),
+            prompt: "test".into(),
+            images: vec![],
+            model: "chosen".into(),
+            effort: ReasoningEffort::Low,
+            codex_fast: false,
+            new_session,
+        };
+        assert!(!client.in_conversation("chosen").await);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (running, first) = (Arc::clone(&client), request(true));
+        let turn = tokio::spawn(async move { running.send_turn(&first, Some(tx)).await });
+        assert!(matches!(rx.recv().await, Some(TurnDelta::Text(t)) if t == "old"));
+        turn.abort();
+        client.cancel_active_turn().await;
+        assert!(client.in_conversation("chosen").await);
+        assert!(!client.in_conversation("another").await);
+
+        // Waits for the end of the first turn, stays in its thread and drops its late text.
+        let answer = client.send_turn(&request(false), None).await?;
+        assert_eq!(answer.raw_text, "t1");
+
+        client.end_conversation().await;
+        assert!(!client.in_conversation("chosen").await);
         client.shutdown().await;
         Ok(())
     }

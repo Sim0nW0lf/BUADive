@@ -77,6 +77,10 @@ enum UiaCommand {
         hwnd: isize,
         reply: oneshot::Sender<Result<Vec<BrowserTab>>>,
     },
+    TopNames {
+        hwnd: isize,
+        reply: oneshot::Sender<Result<Vec<String>>>,
+    },
     ActivateBrowserTab {
         hwnd: isize,
         queries: Vec<String>,
@@ -177,6 +181,9 @@ impl UiaEngine {
                         }
                         UiaCommand::ListBrowserTabs { hwnd, reply } => {
                             let _ = reply.send(backend.list_browser_tabs(hwnd));
+                        }
+                        UiaCommand::TopNames { hwnd, reply } => {
+                            let _ = reply.send(backend.top_names(hwnd));
                         }
                         UiaCommand::ActivateBrowserTab { hwnd, queries, reply } => {
                             let _ = reply.send(backend.activate_browser_tab(hwnd, &queries));
@@ -363,6 +370,14 @@ impl UiaEngine {
             .send(UiaCommand::ListBrowserTabs { hwnd, reply: tx })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
         Self::await_reply(rx, "list_browser_tabs", Duration::from_millis(2500)).await
+    }
+
+    pub async fn top_names(&self, hwnd: isize) -> Result<Vec<String>> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::TopNames { hwnd, reply: tx })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "top_names", Duration::from_millis(1200)).await
     }
 
     pub async fn activate_browser_tab(

@@ -720,18 +720,24 @@ impl AgentHarness {
             cfg.reasoning_effort.as_str()
         );
         let model_label = cfg.model_pill_label();
-        // Roll over the underlying LLM context every 20 turns (or on model switch), because every turn
-        // adds a screen and replies get slower. Speech uses several turns per sentence, so a smaller
-        // limit forgets what was read a minute ago. At turn 14 (70% full), a background session
-        // compacts the older turns and warms up the next one.
-        const MAX_ACP_TURNS_BEFORE_ROLLOVER: usize = 20;
-        const PRECOMPACT_TRIGGER_TURN: usize = 14;
+        // Roll over the underlying LLM context after some turns (or on model switch), because every turn
+        // adds a screen. Speech uses several turns per sentence, so a small limit forgets what was
+        // read a minute ago. Shortly before, a background session compacts the older turns and warms
+        // up the next one.
+        let one_conversation = cfg.provider == buadive_core::ProviderKind::Codex;
+        let (max_session_turns, precompact_turn) = if one_conversation {
+            // Measured with GPT-6.3-Astra: the first word takes about 2 seconds after 1 screen and
+            // after 70. 40 turns stay well below the size at which Codex shortens the thread itself.
+            (40, 34)
+        } else {
+            (20, 14)
+        };
         let switched_model = resume.filter(|p| p.run_id == run_id && p.model_signature != model_signature);
         let same_acp_context = resume.is_some_and(|p| {
             p.used_provider
                 && p.run_id == run_id
                 && p.model_signature == model_signature
-                && p.provider_turns_in_session < MAX_ACP_TURNS_BEFORE_ROLLOVER
+                && p.provider_turns_in_session < max_session_turns
         });
         let mut needs_session = !same_acp_context;
         let mut used_provider = same_acp_context;
@@ -808,6 +814,11 @@ impl AgentHarness {
         let mut pending = resume.filter(|p| p.run_id == run_id && p.cancel_epoch == cancel_epoch)
             .map(|p| p.pending_tasks.clone()).unwrap_or_default();
         self.live_status.write().set_paused_tasks(&pending);
+        // What a continued conversation cannot know, told once with the next request.
+        let mut carried_note = String::new();
+        if one_conversation && resume.is_some_and(|p| p.run_id == run_id && p.cancel_epoch != cancel_epoch) {
+            carried_note = "[STOPPED] The user stopped the previous request. Leave it unless they ask for it again.\n".into();
+        }
         let mut transition: Option<Change> = None;
         let mut round = 0usize;
         let mut retry_attempts = 0u8;
@@ -870,6 +881,17 @@ impl AgentHarness {
                     flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
                 }
                 let mut restore = None;
+                // Steps that ran while the answer was still being written are not part of it when it
+                // is cut off.
+                if one_conversation && !last_action_report.is_empty()
+                    && matches!(change, Change::Interrupt(_) | Change::Replace(_))
+                {
+                    carried_note = format!(
+                        "[INTERRUPTED] The user spoke up during {:?}. Already done there, do not repeat it:\n{}\n",
+                        input.text,
+                        last_action_report.chars().take(800).collect::<String>()
+                    );
+                }
                 if let Change::Interrupt(next) | Change::Replace(next) = &change {
                     if next.is_final {
                         pending.retain(|old| {
@@ -1075,8 +1097,10 @@ impl AgentHarness {
                 recovery_effort_turns = 0;
                 local_reflex_tried_rev = None;
                 handoff_packet = None;
-                needs_session = true;
-                provider_turns_in_session = 0;
+                if !one_conversation {
+                    needs_session = true;
+                    provider_turns_in_session = 0;
+                }
                 precompact_launched = false;
                 final_success = false;
                 final_summary.clear();
@@ -1183,8 +1207,8 @@ impl AgentHarness {
             // Background watermarked pre-compaction + standby session pre-warm at 70% of the rollover
             // budget. Runs concurrently on an isolated sidecar session, and the rollover swaps in the
             // compressed memory + verbatim delta turns with 0ms stall!
-            if provider_turns_in_session >= PRECOMPACT_TRIGGER_TURN
-                && provider_turns_in_session < MAX_ACP_TURNS_BEFORE_ROLLOVER
+            if provider_turns_in_session >= precompact_turn
+                && provider_turns_in_session < max_session_turns
                 && !precompact_launched
                 && used_provider
             {
@@ -1248,7 +1272,7 @@ impl AgentHarness {
             // In long-running sessions, roll over the underlying ACP session so
             // turn #100 stays just as fast (~2s) as turn #1 without overflowing provider context!
             // Never block waiting for background pre-compaction: swap instantaneously if ready!
-            if provider_turns_in_session >= MAX_ACP_TURNS_BEFORE_ROLLOVER {
+            if provider_turns_in_session >= max_session_turns {
                 needs_session = true;
                 provider_turns_in_session = 0;
                 precompact_launched = false;
@@ -2684,7 +2708,14 @@ impl AgentHarness {
             if crate::linux_gameplay::blocks_requested(&input) && last_snap.as_ref().is_some_and(keyboard_game) {
                 turn_prompt.push_str("Emit steps first. Send each directional hotkey as a complete object immediately, with one key per step. No introductory text.\n");
             }
-            turn_prompt.push_str(&recall.render(&input.text, needs_session || round == 1));
+            if !needs_session && !providers.in_conversation(&cfg.provider, &cfg.model).await {
+                needs_session = true;
+                provider_turns_in_session = 0;
+            }
+            // An open conversation already holds what was said and done.
+            let needs_recap = needs_session || (round == 1 && !one_conversation);
+            turn_prompt.push_str(&recall.render(&input.text, needs_recap));
+            turn_prompt.push_str(&std::mem::take(&mut carried_note));
             if let Some(packet) = handoff_packet.take() {
                 turn_prompt.push_str(&packet);
                 turn_prompt.push('\n');
@@ -2703,6 +2734,12 @@ impl AgentHarness {
                     turn_prompt.push_str(&mem_ctx);
                 }
             }
+            if pinned_hwnd.is_none() && (round == 1 || needs_session) {
+                let profiles = buadive_cursor::chrome::choices();
+                if !profiles.is_empty() {
+                    turn_prompt.push_str(&format!("[CHROME PROFILES] {}. Every page belongs to one of them. Follow the user's instructions on which. Always pass its name as \"profile\" in open_url, and in switch_tab with a web page. BUA Dive opens the page in that profile's window and brings it forward, so do not look for the window first. For a link on screen, open_url takes its \"id\" instead of \"url\". Use that when the address ends with \"…\". Clicking a link ignores the profile.\n", buadive_cursor::chrome::list(&profiles)));
+                }
+            }
             if crate::local::location_query(&input.text).is_some() {
                 turn_prompt.push_str("[LOCATE] Point out the requested file, control or text with annotate_screen. Use a visible UIA id, or inspect a screenshot and box the exact region if needed. Do not open or activate the target unless asked. If ambiguous, ask which one. Never claim to have highlighted an unseen target.\n");
             }
@@ -2712,7 +2749,7 @@ impl AgentHarness {
             if needs_session && !strong_plan.is_empty() {
                 turn_prompt.push_str(&format!("[PLAN FROM A STRONGER MODEL]: {strong_plan}\n"));
             }
-            if (round == 1 || needs_session) && (switched_model.is_none() || round > 1) {
+            if needs_recap && (switched_model.is_none() || round > 1) {
                 compacted_memory = compacted_memory.filter(|c| c.is_fresh_for_generation(self.hub.intent_generation()));
                 // Promote any completed background pre-compaction even if rollover was triggered
                 // by a task transition or cross-turn continuation!
@@ -3340,9 +3377,12 @@ impl AgentHarness {
             #[cfg(target_os = "linux")]
             let directions_bg = Arc::clone(&directions);
             let snap_for_spec = last_snap.clone();
+            let links = Arc::new(link_addresses(last_snap.as_ref()));
+            let links_stream = Arc::clone(&links);
             let cursor_for_spec = self.executor.cursor.clone().filter(|_| cfg.animate_cursor);
             let spec_glide_ms = if cfg.realtime_mode { 0 } else { cfg.cursor_glide_ms.min(120) };
-            let allow_thought_nav = cfg.speculative_thought_nav && stream_enabled && pinned_hwnd.is_none();
+            let allow_thought_nav = cfg.speculative_thought_nav && stream_enabled && pinned_hwnd.is_none()
+                && buadive_cursor::chrome::choices().is_empty();
             let thought_nav_dedup: Arc<parking_lot::Mutex<Option<String>>> = Arc::new(parking_lot::Mutex::new(None));
             let thought_nav_dedup_bg = Arc::clone(&thought_nav_dedup);
             let no_think_expected = turn_effort == buadive_core::ReasoningEffort::None;
@@ -3460,7 +3500,8 @@ impl AgentHarness {
                                     StreamParseEvent::Thought(th) => {
                                         status_arc.write().thinking_text = th;
                                     }
-                                    StreamParseEvent::Action(act) => {
+                                    StreamParseEvent::Action(mut act) => {
+                                        resolve_link(&mut act.step, &links_stream);
                                         if !first_cmd {
                                             first_cmd = true;
                                             let ms = stream_started.elapsed().as_millis() as u64;
@@ -4047,7 +4088,10 @@ impl AgentHarness {
             }
 
             let decision = match extract_decision(&resp.raw_text) {
-                Ok(d) => {
+                Ok(mut d) => {
+                    if let AgentDecision::Steps { steps, .. } = &mut d {
+                        steps.iter_mut().for_each(|step| resolve_link(step, &links));
+                    }
                     model_ready = true;
                     providers.mark_ready(
                         &cfg.provider,
@@ -6097,8 +6141,8 @@ impl AgentHarness {
         }
         // Preserve the active session between short commands (issue #25).
         let prewarm = used_provider
-            && should_prewarm_standby_session(provider_turns_in_session, PRECOMPACT_TRIGGER_TURN);
-        // Stop detaches the Codex thread. Replenish it while idle on Linux.
+            && should_prewarm_standby_session(provider_turns_in_session, precompact_turn);
+        // Stop can end the Codex thread. Replenish it while idle on Linux.
         #[cfg(target_os = "linux")]
         let prewarm = prewarm || (used_provider && replenish_stopped_codex(&cfg.provider, self.hub.is_cancelled()));
         if prewarm {
@@ -6829,6 +6873,27 @@ fn build_precompaction_input(
         out.push_str(&format!("CURRENT ACTIVE GOAL: {}\n", active_goal.trim()));
     }
     Some(out)
+}
+
+fn link_addresses(snap: Option<&UiSnapshot>) -> std::collections::HashMap<String, String> {
+    snap.into_iter()
+        .flat_map(|s| &s.nodes)
+        .filter(|n| n.role == "link")
+        .filter_map(|n| Some((n.id.to_ascii_lowercase(), n.value.clone()?)))
+        .collect()
+}
+
+/// The model may name a link by its ID, because long addresses are cut off in the prompt. The ID only
+/// fits the screen it saw, so it is replaced by the full address before any step runs.
+fn resolve_link(step: &mut PlannedStep, links: &std::collections::HashMap<String, String>) {
+    if step.tool != "open_url" {
+        return;
+    }
+    let url = step.args["url"].as_str().unwrap_or_default().trim();
+    let address = step.args["id"].as_str().and_then(|id| links.get(&id.trim().to_ascii_lowercase()));
+    if let Some(address) = address.filter(|_| url.is_empty() || crate::executor::is_cut_off(url)) {
+        step.args["url"] = address.as_str().into();
+    }
 }
 
 /// Formats session memory for Turn 1 or after a context rollover.
@@ -9224,6 +9289,32 @@ fn only_stopped_codex_needs_an_early_standby() {
     assert!(replenish_stopped_codex(&ProviderKind::Codex, true));
     assert!(!replenish_stopped_codex(&ProviderKind::Codex, false));
     assert!(!replenish_stopped_codex(&ProviderKind::Claude, true));
+}
+
+#[test]
+fn a_link_named_by_id_opens_its_full_address() {
+    let link = |id: &str, value: &str| buadive_uia::UiNode {
+        id: id.into(), role: "link".into(), value: Some(value.into()), ..Default::default()
+    };
+    let snap = UiSnapshot {
+        nodes: vec![link("e4", "https://example.com/a/long/address"), link("e5", "https://example.com/other")],
+        ..Default::default()
+    };
+    let links = link_addresses(Some(&snap));
+    let resolved = |tool: &str, args: serde_json::Value| {
+        let mut step = PlannedStep { tool: tool.into(), args };
+        resolve_link(&mut step, &links);
+        step.args["url"].as_str().map(str::to_string)
+    };
+    let full = Some("https://example.com/a/long/address".to_string());
+    assert_eq!(resolved("open_url", serde_json::json!({"id": "E4"})), full);
+    assert_eq!(resolved("open_url", serde_json::json!({"id": "e4", "url": "https://example.com/a/lo…"})), full);
+    assert_eq!(
+        resolved("open_url", serde_json::json!({"id": "e5", "url": "https://example.com/chosen"})).as_deref(),
+        Some("https://example.com/chosen")
+    );
+    assert_eq!(resolved("open_url", serde_json::json!({"id": "e9"})), None);
+    assert_eq!(resolved("click", serde_json::json!({"id": "e4"})), None);
 }
 
 #[test]

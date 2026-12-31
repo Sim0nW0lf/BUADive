@@ -296,6 +296,11 @@ impl ProviderEngine {
         if model.trim().is_empty() {
             return Err("No model selected. Choose a model in Settings.".into());
         }
+        // The check starts a conversation of its own and would end the open one. If the connection is
+        // gone, the next request reports it.
+        if matches!(kind, ProviderKind::Codex) && self.in_conversation(kind, model).await {
+            return Ok((0, true));
+        }
         let key = self.readiness_key(kind, byok, model, effort, codex_fast);
         let codex_fast = key.codex_fast;
         let engine = self.clone();
@@ -315,7 +320,7 @@ impl ProviderEngine {
                         .into(),
                     images: vec![],
                 };
-                match tokio::time::timeout(
+                let checked = match tokio::time::timeout(
                     Duration::from_secs(18),
                     engine.send_turn(&kind_owned, &byok_owned, &probe, None),
                 )
@@ -330,9 +335,30 @@ impl ProviderEngine {
                         engine.cancel_inflight(&kind_owned).await;
                         Err("Model check timed out.".into())
                     }
+                };
+                // The user's next request must not continue the check.
+                if matches!(kind_owned, ProviderKind::Codex) {
+                    let client = engine.warm_codex.lock().await.get(&engine.account).cloned();
+                    if let Some(client) = client {
+                        client.end_conversation().await;
+                    }
                 }
+                checked
             })
             .await
+    }
+
+    /// False when Codex would answer without the conversation so far, for example after its process
+    /// ended. Other providers are not checked.
+    pub async fn in_conversation(&self, kind: &ProviderKind, model: &str) -> bool {
+        if !matches!(kind, ProviderKind::Codex) {
+            return true;
+        }
+        let client = self.warm_codex.lock().await.get(&self.account).cloned();
+        match client {
+            Some(client) => client.in_conversation(model).await,
+            None => false,
+        }
     }
 
     pub async fn disconnect(&self, kind: &ProviderKind) {

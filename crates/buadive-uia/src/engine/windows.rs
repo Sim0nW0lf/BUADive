@@ -161,6 +161,30 @@ impl Backend {
             .map(|items| items.into_iter().map(|(tab, _, _)| tab).collect())
     }
 
+    /// The names of the topmost elements. Chrome tells its profile only there, not in the window title.
+    pub fn top_names(&self, hwnd: isize) -> Result<Vec<String>> {
+        unsafe {
+            let all = self.automation.CreateTrueCondition()?;
+            let mut level = vec![self.automation.ElementFromHandle(as_hwnd(hwnd))?];
+            let mut names = Vec::new();
+            for _ in 0..3 {
+                let mut below = Vec::new();
+                for element in level.iter().take(4) {
+                    let Ok(children) = element.FindAllBuildCache(TreeScope_Children, &all, &self.cache_req) else {
+                        continue;
+                    };
+                    for i in 0..children.Length()?.min(8) {
+                        let child = children.GetElement(i)?;
+                        names.push(child.CachedName()?.to_string());
+                        below.push(child);
+                    }
+                }
+                level = below;
+            }
+            Ok(names)
+        }
+    }
+
     pub fn activate_browser_tab(&self, hwnd: isize, queries: &[String]) -> Result<Option<BrowserTab>> {
         let h = as_hwnd(hwnd);
         let win = window_info_from_hwnd(h, false);

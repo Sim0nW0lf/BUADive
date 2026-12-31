@@ -608,9 +608,9 @@ pub fn validate_tool_schema(tool: &str, args: &Value) -> Result<(), String> {
     }
     match tool {
         "open_url" => {
-            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if url.is_empty() {
-                return Err("open_url requires non-empty 'url'".into());
+            let has = |key: &str| args.get(key).and_then(|v| v.as_str()).is_some_and(|v| !v.trim().is_empty());
+            if !has("url") && !has("id") {
+                return Err("open_url requires non-empty 'url' or the 'id' of a link".into());
             }
         }
         "open_app" => {

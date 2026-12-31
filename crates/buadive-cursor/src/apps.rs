@@ -186,6 +186,12 @@ impl AppCatalog {
         Ok(format!("Opened URL {}", normalized))
     }
 
+    pub fn open_url_in_profile(url: &str, profile: &crate::chrome::ChromeProfile) -> Result<String> {
+        let url = normalize_incognito_url(url)?;
+        shell_execute("chrome.exe", Some(&profile.launch_args(&url)))?;
+        Ok(format!("Opened URL {url} in Chrome profile {:?}", profile.label))
+    }
+
     /// Opens Trace Engine for Connect Trace in Settings. Its link stays out of the `open_url`
     /// allowlist, so the agent's tools cannot use it.
     pub fn open_trace_engine() -> Result<()> {

@@ -189,6 +189,11 @@ impl Backend {
             .zip(nodes.into_iter().map(|n| n.id))
             .collect())
     }
+    /// Only needed to tell Chrome profiles apart, which is limited to Windows.
+    pub fn top_names(&self, _hwnd: isize) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     pub fn list_browser_tabs(&self, h: isize) -> Result<Vec<BrowserTab>> {
         Ok(self.tab_nodes(h)?.into_iter().map(|p| p.0).collect())
     }

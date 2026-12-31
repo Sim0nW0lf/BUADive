@@ -108,6 +108,7 @@ While BUA Dive is drawing a house, say **“Open Calculator.”** It pauses the 
 - **“Scratch that”** drops the active task and returns to the previous one.
 - **“Don’t do the previous task”** removes the most recently paused task while keeping the current one.
 - **Stop** or **Esc** cancels the run and clears paused work.
+- With Codex, all of this stays in one conversation, so **“no, the other one”** still works after an interruption or **Stop**. A new one starts after 40 model turns or a model switch and gets an excerpt of the session so far. **New session** starts empty.
 
 ### Two ways to see change
 
@@ -217,6 +218,7 @@ See the [Linux setup and desktop compatibility guide](docs/linux.md) for runtime
 - Press **Alt+Shift+Space** to toggle listening. Change it in **Settings → Controls** and click **Save**. Try `Ctrl+Shift+K`. If Windows rejects the shortcut, the current binding stays active. Right-click the tray icon to open or quit the app.
 - On macOS, if the recorder misses a combination, type `Cmd+Shift+K` or `⌘⇧K` under **Settings → Controls → Microphone shortcut**. Press Enter or choose **Apply shortcut**. If macOS reserves that combination, choose another one.
 - On Windows, enable **Settings → Controls → Hold to talk** to mute the mic and finish your utterance when you release the shortcut. The task keeps running.
+- With several Chrome profiles on Windows and Chrome as the default browser, BUA Dive opens every page in the profile it belongs to. Tell your model which pages belong where, for example in the `AGENTS.md` that Codex reads. Use the names Chrome shows in its profile menu.
 - To leave browser tabs clear, turn on **Settings → Controls → Show notch at bottom**. Turn it off to restore the previous top style.
 - **Live typing** is off by default. Press Enter or Run to submit. Enable Live typing in Controls to send partial drafts as you type.
 - While the agent is working, say "After that, open Maps" or "Queue this: open Maps" to queue a separate task. The queue runs in order after success. Stop cancels the run.
