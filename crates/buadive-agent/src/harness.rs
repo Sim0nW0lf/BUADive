@@ -720,11 +720,12 @@ impl AgentHarness {
             cfg.reasoning_effort.as_str()
         );
         let model_label = cfg.model_pill_label();
-        // Roll over the underlying ACP LLM context every 10 turns (or on model switch) so turn #92
-        // stays just as fast as turn #1 (~2s instead of 14s!). At turn 7 (70% full), fire an async
-        // background sidecar pre-compactor + standby session pre-warm so Turn 10 swaps with 0ms stall!
-        const MAX_ACP_TURNS_BEFORE_ROLLOVER: usize = 10;
-        const PRECOMPACT_TRIGGER_TURN: usize = 7;
+        // Roll over the underlying LLM context every 20 turns (or on model switch), because every turn
+        // adds a screen and replies get slower. Speech uses several turns per sentence, so a smaller
+        // limit forgets what was read a minute ago. At turn 14 (70% full), a background session
+        // compacts the older turns and warms up the next one.
+        const MAX_ACP_TURNS_BEFORE_ROLLOVER: usize = 20;
+        const PRECOMPACT_TRIGGER_TURN: usize = 14;
         let switched_model = resume.filter(|p| p.run_id == run_id && p.model_signature != model_signature);
         let same_acp_context = resume.is_some_and(|p| {
             p.used_provider
@@ -1176,10 +1177,9 @@ impl AgentHarness {
                 break;
             }
 
-            // Background watermarked pre-compaction + standby session pre-warm at 70% of rollover
-            // budget (turn 7 of 10). Runs concurrently on an isolated sidecar session so turns 8-10
-            // execute with ZERO interruption, and Turn 10 swaps in the compressed memory + verbatim
-            // delta turns with 0ms stall!
+            // Background watermarked pre-compaction + standby session pre-warm at 70% of the rollover
+            // budget. Runs concurrently on an isolated sidecar session, and the rollover swaps in the
+            // compressed memory + verbatim delta turns with 0ms stall!
             if provider_turns_in_session >= PRECOMPACT_TRIGGER_TURN
                 && provider_turns_in_session < MAX_ACP_TURNS_BEFORE_ROLLOVER
                 && !precompact_launched
@@ -1242,7 +1242,7 @@ impl AgentHarness {
                 }
             }
 
-            // In long-running sessions, roll over the underlying ACP session every 10 turns so
+            // In long-running sessions, roll over the underlying ACP session so
             // turn #100 stays just as fast (~2s) as turn #1 without overflowing provider context!
             // Never block waiting for background pre-compaction: swap instantaneously if ready!
             if provider_turns_in_session >= MAX_ACP_TURNS_BEFORE_ROLLOVER {
@@ -2693,7 +2693,7 @@ impl AgentHarness {
                 }
             }
             if pinned_hwnd.is_none() && (round == 1 || needs_session) {
-                let mem_ctx = self.executor.memory.compact_prompt_context(1400);
+                let mem_ctx = self.executor.memory.compact_prompt_context(3600);
                 if !mem_ctx.is_empty() {
                     turn_prompt.push_str(&mem_ctx);
                 }
@@ -2737,7 +2737,7 @@ impl AgentHarness {
                 ));
             }
             if !input.is_final {
-                turn_prompt.push_str("[LIVE PARTIAL SPEECH — USER IS STILL SPEAKING MID-SENTENCE]: Infer ONLY clear, unambiguous prerequisite actions (open named app/URL, click named button, or draw on an active canvas). CRITICAL: NEVER type the user's spoken filler, narration, or meta-speech (e.g. 'You know what...', 'this is what I'm talking about', 'bro') into any search bar or text box! NEVER launch random apps or Google-search incomplete fragments! On a canvas (Paint/Excalidraw/Blender), batch tool select + color + draw together. Do NOT call done until speech finishes.\n");
+                turn_prompt.push_str("[LIVE PARTIAL SPEECH — USER IS STILL SPEAKING MID-SENTENCE]: Infer ONLY clear, unambiguous prerequisite actions (open named app/URL, click named button, or draw on an active canvas). CRITICAL: NEVER type the user's spoken filler, narration, or meta-speech (e.g. 'You know what...', 'this is what I'm talking about', 'bro') into any search bar or text box! NEVER launch random apps or Google-search incomplete fragments! On a canvas (Paint/Excalidraw/Blender), batch tool select + color + draw together. Do NOT call done until speech finishes. Look up, open and search what is already clear. Sending, typing into a message, changing and answering wait until the user has finished. Never ask what an unfinished sentence means.\n");
             }
             if continuous_mode {
                 turn_prompt.push_str("[CONTINUOUS MODE — RUN FOREVER UNTIL USER SAYS STOP]: Do NOT call done! Keep the conversation/task going continuously. After sending a message or completing a turn, call wait({\"ms\":15000,\"until_change\":true}) so CV passively watches for the next reply/update (0 wasted turns, instant cancel when user says 'stop'), then respond again.\n");
@@ -3560,6 +3560,8 @@ impl AgentHarness {
                         #[cfg(not(target_os = "linux"))]
                         let game_direction = false;
                         if s_act.is_consequential
+                            || self.hub.is_user_speaking() && crate::consent::waits_for_speech_end(
+                                &s_act.step.tool, &s_act.step.args, last_snap.as_ref())
                             || violates_draft_hold(&input.text, &s_act.step.tool, &s_act.step.args)
                             || streamed_in_turn >= MAX_STREAMED_CHAIN
                             || crate::plan_guard::blocks_click_for_highlight_goal(
@@ -4236,6 +4238,20 @@ impl AgentHarness {
                         );
                         recovery_note = "[GAME NOT OVER]: The Chess game is STILL ACTIVE (no Rematch / Checkmate / Game Over popup in DOM yet)! Do NOT claim checkmate early — inspect the live board image & move list and play your next move IMMEDIATELY!".into();
                         continue;
+                    }
+                    if pinned_hwnd.is_none() && self.hub.is_user_speaking() {
+                        if let Some(change) = self.hear_out(&run_id, step, steer_rx, &mut pending, &mut input,
+                            &mut committed_prefix, &mut steer_notes).await
+                        {
+                            transition = Some(change);
+                            continue 'planning;
+                        }
+                        if self.hub.is_cancelled() {
+                            continue 'planning;
+                        }
+                        if agenda::norm_words(&planned_for.text) != agenda::norm_words(&input.text) {
+                            interrupted_by_steer = Some(input.clone());
+                        }
                     }
                     // If a new user voice/text steer arrived during this turn, don't finish early!
                     if let Some(st_ev) = interrupted_by_steer.take() {
@@ -4928,6 +4944,18 @@ impl AgentHarness {
                                     break;
                                 }
                             }
+                        }
+                        if pinned_hwnd.is_none()
+                            && crate::consent::waits_for_speech_end(&planned.tool, &planned.args, last_snap.as_ref())
+                        {
+                            if let Some(change) = self.hear_out(&run_id, step, steer_rx, &mut pending, &mut input,
+                                &mut committed_prefix, &mut steer_notes).await
+                            {
+                                transition = Some(change);
+                                continue 'planning;
+                            }
+                            // The step was planned before the user finished the sentence.
+                            plan_revised |= agenda::norm_words(&planned_for.text) != agenda::norm_words(&input.text);
                         }
                         let mut hard_redirect = false;
                         while let Ok(ev) = steer_rx.try_recv() {
@@ -6087,7 +6115,11 @@ impl AgentHarness {
         } else if !silent && input.is_final && !final_summary.is_empty()
             && final_summary != "Discarded the current task."
         {
-            recall.remember(&input.text, final_success.then_some(final_summary.as_str()));
+            if final_success {
+                recall.remember(&input.text, Some(&final_summary));
+            } else {
+                recall.remember_open(&input.text, &final_summary);
+            }
         }
         Ok(AgentRunOutcome {
             recall,
@@ -6238,6 +6270,38 @@ impl AgentHarness {
             return true;
         }
         false
+    }
+
+    /// Lets the user finish speaking and takes over what they added.
+    #[allow(clippy::too_many_arguments)]
+    async fn hear_out(
+        &self,
+        run_id: &str,
+        step: usize,
+        steer_rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
+        pending: &mut Vec<Paused>,
+        input: &mut SteerEvent,
+        committed_prefix: &mut String,
+        notes: &mut Vec<String>,
+    ) -> Option<Change> {
+        if self.hub.is_user_speaking() {
+            self.live_status.write().activity = Activity::Watching;
+            self.hub.wait_for_silence().await;
+        }
+        while let Ok(ev) = steer_rx.try_recv() {
+            if !ev.is_user_intent()
+                || agenda::is_stale_revision(input, &ev)
+                || self.queue_follow_up(run_id, step, pending, input, &ev)
+            {
+                continue;
+            }
+            if let Some(change) = agenda::route(input, &ev) {
+                self.hub.bump_intent_generation();
+                return Some(change);
+            }
+            self.apply_steer_event(run_id, step, &ev, input, committed_prefix, notes);
+        }
+        None
     }
 
     fn apply_steer_event(

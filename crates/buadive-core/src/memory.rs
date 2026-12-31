@@ -478,7 +478,7 @@ impl MemoryStore {
                 .take(4)
                 .map(|(h, b)| {
                     let clean_h = h.trim_start_matches('#').trim();
-                    let body_short: String = b.trim().replace('\n', " ").chars().take(120).collect();
+                    let body_short: String = b.trim().replace('\n', " ").chars().take(400).collect();
                     format!("- {}: {}", clean_h, body_short)
                 })
                 .collect();
@@ -524,7 +524,7 @@ impl MemoryStore {
                         .replace("**Goal**: ", "")
                         .replace(" | **Result**: ", " -> ")
                         .chars()
-                        .take(120)
+                        .take(400)
                         .collect();
                     Some(format!("- [{}] {}", format_relative_age(age_secs), compact))
                 })

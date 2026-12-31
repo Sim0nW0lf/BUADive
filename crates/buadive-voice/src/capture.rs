@@ -904,6 +904,9 @@ fn run_continuous_listening(
             }
             let frame_seq = ring.push(now_ms, rms, voiced, frame.clone());
 
+            if voiced && !standby && !suppress_playback(standby) {
+                hub.note_voice();
+            }
             if !standby {
                 let mut st = ui.write();
                 if voiced { st.last_voice_frame = Some(Instant::now()); }
@@ -1670,6 +1673,7 @@ fn is_cancel_command(text: &str) -> bool {
         .or_else(|| buadive_core::indonesian::command(text).map(Into::into))
         .or_else(|| buadive_core::romanian::command(text))
         .or_else(|| buadive_core::french::command(text))
+        .or_else(|| buadive_core::german::command(text))
         .or_else(|| buadive_core::turkish::command(text))
         .or_else(|| buadive_core::chinese::command(text))
         .unwrap_or(clean);

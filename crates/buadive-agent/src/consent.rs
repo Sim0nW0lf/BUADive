@@ -107,6 +107,45 @@ pub(crate) fn approval_label(
     }
 }
 
+/// Actions that are hard to take back. The rest of the sentence may change them, so they wait until
+/// the user has stopped speaking. Looking, opening and searching start right away.
+pub(crate) fn waits_for_speech_end(tool: &str, args: &Value, snap: Option<&UiSnapshot>) -> bool {
+    match tool {
+        "done" | "toggle" | "drag_drop" => true,
+        "type_text" | "set_value" => {
+            let (id, name) = (args["id"].as_str(), args["name"].as_str());
+            let node = if id.is_some() || name.is_some() {
+                snap.and_then(|s| s.find_node(id, name))
+            } else {
+                snap.and_then(|s| s.nodes.iter().find(|n| n.has_focus && is_text_box(n)))
+            };
+            let label = node.map(|n| n.name.as_str()).or(name).unwrap_or_default().to_lowercase();
+            !label.split(|c: char| !c.is_alphanumeric())
+                .any(|w| ["search", "such", "durchsuch", "address", "adress", "filter"].iter().any(|p| w.starts_with(p)))
+        }
+        "hotkey" | "press" | "press_key" | "keypress" | "key" | "hold_key" => {
+            let keys = extract_hotkey_string(args).to_ascii_lowercase();
+            let main = keys.rsplit('+').next().unwrap_or_default().trim();
+            matches!(main, "enter" | "return" | "delete" | "del" | "backspace" | "bksp")
+                || matches!(keys.replace(' ', "").as_str(), "ctrl+v" | "ctrl+x" | "ctrl+s" | "ctrl+w" | "alt+f4")
+        }
+        "click" | "click_number" | "select" | "expand" => {
+            if snap.is_some_and(is_freeform) {
+                return false;
+            }
+            let (id, name) = (args["id"].as_str(), args["name"].as_str());
+            // A number or a point does not tell what the click does.
+            if id.is_none() && name.is_none() {
+                return true;
+            }
+            let label = name.or_else(|| Some(snap?.find_node(id, None)?.name.as_str()));
+            label.is_some_and(|l| l.trim().to_lowercase().starts_with("submit"))
+                || approval_label(tool, args, snap, None).is_some_and(|label| label != UNLABELED)
+        }
+        _ => false,
+    }
+}
+
 fn is_executable_path(raw: &str) -> bool {
     let low = raw.trim().trim_matches('"').to_ascii_lowercase();
     [
@@ -392,6 +431,37 @@ mod tests {
         }
         let calculator = snap("Calculator", vec![node("e1", "edit", "Display", 0)]);
         assert_eq!(ask("hotkey", json!({"keys": "enter"}), &calculator), None);
+    }
+
+    #[test]
+    fn only_steps_that_are_hard_to_take_back_wait_for_the_end_of_speech() {
+        let chat = snap("Chat", vec![
+            node("e1", "combo", "Search threads", 0), node("e2", "edit", "Message Anna", 100),
+            node("e3", "btn", "Submit message", 200), node("e4", "btn", "Go back", 300), node("e5", "btn", "Senden", 400),
+        ]);
+        for (tool, args) in [
+            ("type_text", json!({"id": "e2", "text": "Er hat geantwortet.", "press_enter": true})),
+            ("type_text", json!({"text": "Er hat geantwortet."})),
+            ("hotkey", json!({"keys": "enter"})),
+            ("click", json!({"id": "e3"})),
+            ("click", json!({"name": "Submit message"})),
+            ("click", json!({"id": "e5"})),
+            ("click", json!({"number": 3})),
+            ("done", json!({"summary": "Welche Farben meinst du?"})),
+        ] {
+            assert!(waits_for_speech_end(tool, &args, Some(&chat)), "{tool} {args}");
+        }
+        for (tool, args) in [
+            ("inspect", json!({})),
+            ("screenshot", json!({"resolution": "480p"})),
+            ("switch_tab", json!({"target": "Chat"})),
+            ("open_url", json!({"url": "https://example.com"})),
+            ("hotkey", json!({"keys": "ctrl+k"})),
+            ("type_text", json!({"id": "e1", "text": "Entwurf"})),
+            ("click", json!({"id": "e4"})),
+        ] {
+            assert!(!waits_for_speech_end(tool, &args, Some(&chat)), "{tool} {args}");
+        }
     }
 
     #[test]

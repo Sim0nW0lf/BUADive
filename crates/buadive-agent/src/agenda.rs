@@ -232,6 +232,7 @@ pub(crate) fn strip_mid_sentence_reversal(raw_text: &str) -> Option<String> {
         .or_else(|| buadive_core::bengali::interpret(&raw))
         .or_else(|| buadive_core::romanian::interpret(&raw))
         .or_else(|| buadive_core::french::interpret(&raw))
+        .or_else(|| buadive_core::german::interpret(&raw))
         .or_else(|| buadive_core::chinese::interpret(&raw));
     let text = english.as_deref().unwrap_or(&raw);
     for marker in [
@@ -301,6 +302,7 @@ pub(crate) fn unfinished_request(s: &str) -> bool {
         || buadive_core::bengali::is_unfinished(s)
         || buadive_core::romanian::is_unfinished(s)
         || buadive_core::french::is_unfinished(s)
+        || buadive_core::german::is_unfinished(s)
         || buadive_core::chinese::is_unfinished(s)
     {
         return true;
@@ -344,6 +346,7 @@ pub(crate) enum SpeechRouteKind {
 /// `"Draft a reply saying thank you"` return `false` because they carry an action verb & payload.
 pub(crate) fn is_standalone_acknowledgment(raw_text: &str) -> bool {
     if buadive_core::french::is_thanks(raw_text)
+        || buadive_core::german::is_thanks(raw_text)
         || buadive_core::chinese::is_thanks(raw_text)
         || buadive_core::bengali::is_thanks(raw_text)
     {
@@ -508,7 +511,7 @@ pub(crate) fn is_destructive_goal(goal: &str) -> bool {
         || buadive_core::bengali::is_destructive(goal)
 }
 
-fn norm_words(s: &str) -> Vec<String> {
+pub(crate) fn norm_words(s: &str) -> Vec<String> {
     s.split_whitespace()
         .map(|w| {
             w.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '"' | '“' | '”'))
@@ -614,6 +617,9 @@ pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
     if hold_enter(&ev.text) { return true; }
     if !ev.is_final {
         return false;
+    }
+    if buadive_core::german::corrects(&ev.text) {
+        return true;
     }
     let raw = clean(&ev.text);
     let english = buadive_core::to_english(&raw);
@@ -1145,7 +1151,9 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if active.session.is_some() && active.session == ev.session && unfinished_request(&active.text) {
         return None;
     }
-    if is_dependent_continuation(&active.text, &raw, text) {
+    if is_dependent_continuation(&active.text, &raw, text)
+        || buadive_core::german::continues(&active.text, &ev.text)
+    {
         return None;
     }
     #[cfg(target_os = "linux")]
@@ -1288,6 +1296,29 @@ mod tests {
             assert!(!matches!(route(&first, &voice(2, text)),
                 Some(Change::Stop | Change::Discard | Change::DropPrevious | Change::DropOriginal)), "{text}");
         }
+    }
+
+    #[test]
+    fn german_sentences_survive_a_pause() {
+        for (first, next) in [
+            ("Frag mal Anna, ob das...", "Auf diese Art und Weise gewünscht ist."),
+            ("Dann sag ihm, dass die Datei fertig ist.", "Er soll am besten"),
+            ("Meine Meinung zu dem Entwurf ist, dass man das umsetzen kann.", "Man muss nur die Farben"),
+            ("Öffne mal die Einstellungen hier.", "Unten steht Privacy."),
+            ("Öffne wieder den anderen Chat.", "Ja, genau."),
+            ("Öffne die Übersicht", "Chrome Tab"),
+        ] {
+            assert!(route(&voice(1, first), &voice(2, next)).is_none(), "{first} / {next}");
+        }
+        let first = voice(1, "Schau mal wieder in den vorherigen Chat.");
+        assert!(route(&first, &voice(2, "Nein, einer davor.")).is_none());
+        assert!(revises_plan(&first, &voice(2, "Nein, einer davor.")));
+        assert!(!revises_plan(&first, &voice(2, "Und lies mir die letzte Antwort vor.")));
+        assert!(matches!(route(&first, &voice(2, "Stopp!")), Some(Change::Stop)));
+        assert!(matches!(route(&first, &voice(2, "Vergiss das.")), Some(Change::Discard)));
+        let Some(Change::Replace(ev)) = route(&first, &voice(2, "Vergiss das, öffne Chrome")) else { panic!() };
+        assert_eq!(ev.text, "öffne Chrome");
+        assert!(matches!(route(&first, &voice(2, "Neues Thema: Wie ist das Wetter?")), Some(Change::Interrupt(_))));
     }
 
     #[test]
